@@ -1,0 +1,164 @@
+#
+# Copyright (c) 2025 Huawei Technologies Co., Ltd. All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# This file is a part of the vllm-ascend project.
+#
+
+ARG CANN_QUAY_URL="swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann"
+ARG CANN_VERSION="9.2.0_20260930220649"
+FROM ${CANN_QUAY_URL}:${CANN_VERSION}-950-openeuler24.03-py3.12
+
+ARG PIP_INDEX_URL="https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple"
+ARG MOONCAKE_INDEX_URL="https://mirrors.aliyun.com/pypi/web/simple"
+ARG PYTORCH_INDEX_URL="https://download.pytorch.org/whl/cpu/"
+ARG ASCEND_INDEX_URL="https://mirrors.huaweicloud.com/ascend/repos/pypi"
+ARG APTMIRROR=""
+ARG GIT_PROXY=""
+ARG PIP_TRUSTED_HOST=""
+
+WORKDIR /workspace
+
+SHELL ["/bin/bash", "-c"]
+
+# Install clang (for triton-ascend) and Mooncake
+ARG MOONCAKE_TAG=0.3.11.post1
+RUN yum update -y && \
+    yum install -y git vim wget curl protobuf protobuf-devel protobuf-compiler net-tools gcc gcc-c++ make cmake numactl numactl-devel libibverbs-devel jemalloc hiredis-devel clang patch && \
+    source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
+    python3 -m pip install mooncake-transfer-engine-npu==${MOONCAKE_TAG} --extra-index-url ${MOONCAKE_INDEX_URL} && \
+    rm -rf /var/cache/yum/*
+
+# Upgrade CANN ops package to 9.2.0
+# ARG TARGETPLATFORM
+# RUN ARCH=$(case "${TARGETPLATFORM}" in \
+#         "linux/amd64") echo "x86_64" ;; \
+#         "linux/arm64") echo "aarch64" ;; \
+#         *) echo "Unsupported TARGETPLATFORM: ${TARGETPLATFORM}" && exit 1 ;; \
+#     esac) && \
+#     CANN_OPS_URL=https://ascend-repo.obs.cn-east-2.myhuaweicloud.com/CANN/CANN%209.2.T3/Ascend-cann-950-ops_9.2.0-beta.2_linux-${ARCH}.run && \
+#     wget --quiet --header="Referer: https://www.hiascend.com/" ${CANN_OPS_URL} -O ~/Ascend-cann-ops-9.2.0.run && \
+#     chmod +x ~/Ascend-cann-ops-9.2.0.run && \
+#     ~/Ascend-cann-ops-9.2.0.run --quiet --install --install-for-all && \
+#     rm -f ~/Ascend-cann-ops-9.2.0.run
+
+# Install modelscope (for fast download) and ray (for multinode)
+RUN pip config set global.index-url ${PIP_INDEX_URL} && \
+    if [ -n "$PIP_TRUSTED_HOST" ]; then pip config set global.trusted-host "$PIP_TRUSTED_HOST"; fi && \
+    python3 -m pip install 'modelscope<1.38' 'ray>=2.47.1,<=2.48.0' 'protobuf>3.20.0' && \
+    python3 -m pip cache purge
+
+# Install vLLM
+ARG VLLM_REPO=https://github.com/vllm-ascend/DSv4.1
+ARG VLLM_TAG=water18
+# Mirror every github.com URL anonymously. The repo-scoped token must NOT be
+# attached to public sources (cargo git deps reject it with HTTP 401).
+RUN --mount=type=secret,id=github_token,required=false \
+    TOKEN=$(cat /run/secrets/github_token 2>/dev/null || true); \
+    if [ -n "$GIT_PROXY" ]; then \
+        PROXY="${GIT_PROXY#https://}"; \
+        git config --global url."https://${PROXY}https://github.com/".insteadOf "https://github.com/"; \
+    fi && \
+    AUTH=""; [ -n "$TOKEN" ] && AUTH="x-access-token:${TOKEN}@"; \
+    CLONE_REPO="$VLLM_REPO"; \
+    case "$VLLM_REPO" in \
+        https://github.com/*) \
+            if [ -n "$GIT_PROXY" ] && [ -n "$AUTH" ]; then \
+                CLONE_REPO="https://${AUTH}${GIT_PROXY#https://}https://github.com/${VLLM_REPO#https://github.com/}"; \
+            fi ;; \
+    esac && \
+    git clone --depth 1 -b $VLLM_TAG "$CLONE_REPO" /vllm-workspace/vllm && \
+    git -C /vllm-workspace/vllm remote set-url origin "$VLLM_REPO"
+# In x86, triton will be installed by vllm. But in Ascend, triton doesn't work correctly. we need to uninstall it.
+RUN VLLM_TARGET_DEVICE="empty" python3 -m pip install -e /vllm-workspace/vllm/[audio] --extra-index-url ${PYTORCH_INDEX_URL} && \
+    python3 -m pip uninstall -y triton && \
+    python3 -m pip cache purge
+
+# Install vllm-ascend
+ARG SOC_VERSION="ascend950dt_9582"
+ARG COMPILE_CUSTOM_KERNELS=1
+ENV SOC_VERSION=$SOC_VERSION \
+    TASK_QUEUE_ENABLE=1 \
+    OMP_NUM_THREADS=1
+COPY . /vllm-workspace/vllm-ascend/
+
+RUN export PIP_EXTRA_INDEX_URL="${ASCEND_INDEX_URL}" && \
+    source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
+    source /usr/local/Ascend/nnal/atb/set_env.sh && \
+    python3 -m pip install -e /vllm-workspace/vllm-ascend/ --extra-index-url ${PYTORCH_INDEX_URL} && \
+    python3 -m pip uninstall -y triton triton-ascend && \
+    python3 -m pip install concurrent-log-handler fastokens==0.2.0 && \
+    python3 -m pip cache purge
+    
+ARG TARGETPLATFORM
+RUN ARCH=${TARGETPLATFORM:-$(uname -m)}; \
+    case "$ARCH" in \
+        "linux/arm64"|"aarch64") \
+        FLA_WHL="https://ascend-triton-open.obs.cn-north-4.myhuaweicloud.com/triton-ascend/20261013182112/triton_ascend-3.6.0%2Bdev20261013182112-cp312-cp312-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl"; \
+        FLA_FILE="triton_ascend-3.6.0+dev20261013182112-cp312-cp312-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl" ;; \
+        "linux/amd64"|"x86_64") \
+        FLA_WHL="https://ascend-triton-open.obs.cn-north-4.myhuaweicloud.com/triton-ascend/20261013182112/triton_ascend-3.6.0%2Bdev20261013182112-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl"; \
+        FLA_FILE="triton_ascend-3.6.0+dev20261013182112-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl" ;; \
+        *) echo "Unsupported arch for flash-linear-attention-npu: $ARCH" && exit 1 ;; \
+    esac && \
+    cd /vllm-workspace && \
+    wget "$FLA_WHL" && \
+    pip install "$FLA_FILE" --no-deps && \
+    pip uninstall -y triton
+
+# Install custom op
+RUN cd /vllm-workspace && \
+    source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
+    source /usr/local/Ascend/nnal/atb/set_env.sh && \
+    git clone https://github.com/earthmanylf/step-ops.git && \
+    cd step-ops && \
+    chmod u+x cann-ops-transformer-step5_ops_v2_linux-aarch64.run cann_ops_transformer-1.0.0-py3-none-any.whl && \
+    ./cann-ops-transformer-step5_ops_v2_linux-aarch64.run && \
+    python3 -m pip install --force-reinstall --no-deps cann_ops_transformer-1.0.0-py3-none-any.whl
+
+# Install _rust_tool_parser for the Rust frontend.
+ENV PATH="/root/.cargo/bin:$PATH"
+RUN cd /vllm-workspace/vllm && \
+    export PROTOC_INCLUDE=/usr/include && \
+    python3 -m pip install setuptools-rust && \
+    ./build_rust.sh
+
+RUN echo "export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:/usr/local/lib" >> ~/.bashrc
+RUN echo "export ASCEND_CUSTOM_OPP_PATH=$ASCEND_OPP_PATH/vendors/step5_ops_v2_transformer" >> ~/.bashrc
+RUN echo "export LD_LIBRARY_PATH=/usr/local/Ascend/cann-9.2.0/opp/vendors/step5_ops_v2_transformer/op_api/lib/:${LD_LIBRARY_PATH}" >> ~/.bashrc
+
+# ===== Conditional installation based on BUILD_TYPE =====
+# All ARG definitions are in the same stage for better maintainability
+ARG BUILD_TYPE="release"
+ARG MEMCACHE_VERSION
+ARG MEMCACHE_DATE
+ARG MEMFABRIC_VERSION
+ARG MEMFABRIC_DATE
+ARG TORCH_NPU_VERSION
+ARG TORCH_NPU_DATE
+ARG TRITON_ASCEND_VERSION
+ARG TRITON_ASCEND_PACKAGE_VERSION
+ARG DAILY_DEPS_MODE="full"
+
+# Install daily packages via shared script
+COPY .github/workflows/scripts/install_daily_deps.sh /tmp/
+RUN if [ "$BUILD_TYPE" = "daily" ]; then \
+        bash /tmp/install_daily_deps.sh; \
+    else \
+        echo "Building release version without daily packages"; \
+    fi && rm -f /tmp/install_daily_deps.sh
+
+RUN export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:/usr/local/Ascend/cann-9.2.0/aarch64-linux/devlib/linux/aarch64/ && \
+    pip install flash-attn-npu==0.4.2.post1 --no-build-isolation
+
+CMD ["/bin/bash"]
