@@ -31,9 +31,21 @@ from vllm.models.step5.sparse_summary_cache import (
     step5_sparse_summary_cache_bytes_per_block,
 )
 
+from vllm_ascend.models.step5.dsa_kernels import _is_910b
 from vllm_ascend.models.step5.summary_kernels import csa_reset_blocks
 
 logger = init_logger(__name__)
+
+# 910B cannot materialise fp8: neither the Triton-Ascend backend nor the CANN
+# ops lower a float -> fp8 conversion ("unsupported datatype for
+# arith::TruncFOp" / "aclnnInplaceCopy failed"), so on A2/A3 the summary mean
+# cache is stored as bfloat16 instead of the upstream fp8 e4m3. bf16 is what
+# the indexer scoring kernel already computes in and is strictly more precise
+# (7 vs 3 mantissa bits). Every element therefore costs 2 bytes instead of 1:
+# the backing tensor stays uint8 and the payload is reinterpreted through
+# ``view(dtype)``. The 950 path keeps the upstream uint8/e4m3 layout exactly.
+_MEAN_DTYPE = torch.bfloat16 if _is_910b() else torch.uint8
+_MEAN_ELEM_BYTES = 2 if _is_910b() else 1
 
 
 @dataclass
@@ -267,18 +279,23 @@ class AscendStep5SparseSummaryCacheLayer(Step5SparseSummaryCacheLayer):
                 f"block_size={block_size}."
             )
         num_blocks = token_capacity // block_size
-        summary_dtype = torch.uint8
+        summary_dtype = _MEAN_DTYPE
         proxy_dim = int(getattr(self._sparse_config, "proxy_dim", 0) or 0)
         num_proxy_kv_heads = int(
             getattr(self._target_impl, "summary_cache_num_proxy_kv_heads", 1) or 1
         )
-        payload_size_bytes = step5_sparse_summary_cache_bytes_per_block(
-            block_size=block_size,
-            region_block_size=int(self._target_impl.sparse_region_block_size),
-            proxy_dim=proxy_dim,
-            num_kv_heads=num_proxy_kv_heads,
-            sum_dtype=summary_dtype,
-            count_dtype=summary_dtype,
+        # The upstream helper returns the mean ELEMENT count per block (it
+        # ignores sum_dtype/count_dtype); scale to the bf16 byte footprint here.
+        payload_size_bytes = (
+            step5_sparse_summary_cache_bytes_per_block(
+                block_size=block_size,
+                region_block_size=int(self._target_impl.sparse_region_block_size),
+                proxy_dim=proxy_dim,
+                num_kv_heads=num_proxy_kv_heads,
+                sum_dtype=summary_dtype,
+                count_dtype=summary_dtype,
+            )
+            * _MEAN_ELEM_BYTES
         )
         backing_bytes = (
             (int(payload_size_bytes) + int(block_size) - 1) // int(block_size)
@@ -317,18 +334,32 @@ class AscendStep5SparseSummaryCacheLayer(Step5SparseSummaryCacheLayer):
             except Exception:
                 pass
             with _torch.no_grad():
-                fp16_vals = _torch.full(
-                    cache.mean_cache.shape,
-                    _fill_mean,
-                    dtype=_torch.float16,
-                    device=cache.mean_cache.device,
-                ).to(_torch.float8_e4m3fn)
-                cache.mean_cache.view(_torch.uint8).copy_(
-                    fp16_vals.view(_torch.uint8)
-                )
+                if _MEAN_DTYPE is torch.bfloat16:
+                    # A2/A3: cache already holds bf16, fill directly.
+                    cache.mean_cache.copy_(
+                        _torch.full(
+                            cache.mean_cache.shape,
+                            _fill_mean,
+                            dtype=_MEAN_DTYPE,
+                            device=cache.mean_cache.device,
+                        )
+                    )
+                else:
+                    # 950 (upstream): fp16 -> fp8 double-round fill, copied as
+                    # raw bytes into the uint8 backing.
+                    fp16_vals = _torch.full(
+                        cache.mean_cache.shape,
+                        _fill_mean,
+                        dtype=_torch.float16,
+                        device=cache.mean_cache.device,
+                    ).to(_torch.float8_e4m3fn)
+                    cache.mean_cache.view(_torch.uint8).copy_(
+                        fp16_vals.view(_torch.uint8)
+                    )
             logger.info_once(
                 "DecodeBenchConnector: filled summary mean_cache with "
-                "dummy fp8 values (mean=%.6f, shape=%s)",
+                "dummy %s values (mean=%.6f, shape=%s)",
+                _MEAN_DTYPE,
                 _fill_mean,
                 tuple(cache.mean_cache.shape),
             )
@@ -377,14 +408,17 @@ class AscendStep5SparseSummaryCacheLayer(Step5SparseSummaryCacheLayer):
             num_kv_heads=num_proxy_kv_heads,
             proxy_dim=proxy_dim,
         )
-        summary_dtype = summary_dtype or torch.uint8
-        expected_bytes = step5_sparse_summary_cache_bytes_per_block(
-            block_size=config.page_size,
-            region_block_size=config.region_block_size,
-            proxy_dim=config.proxy_dim,
-            num_kv_heads=config.num_kv_heads,
-            sum_dtype=torch.uint8,
-            count_dtype=torch.uint8,
+        summary_dtype = summary_dtype or _MEAN_DTYPE
+        expected_bytes = (
+            step5_sparse_summary_cache_bytes_per_block(
+                block_size=config.page_size,
+                region_block_size=config.region_block_size,
+                proxy_dim=config.proxy_dim,
+                num_kv_heads=config.num_kv_heads,
+                sum_dtype=summary_dtype,
+                count_dtype=summary_dtype,
+            )
+            * _MEAN_ELEM_BYTES
         )
         if int(backing.shape[1]) < expected_bytes:
             raise RuntimeError(
@@ -397,12 +431,15 @@ class AscendStep5SparseSummaryCacheLayer(Step5SparseSummaryCacheLayer):
             * int(config.num_kv_heads)
             * int(config.proxy_dim)
         )
-        if int(backing.shape[1]) < sum_elems:
+        sum_bytes = sum_elems * _MEAN_ELEM_BYTES
+        if int(backing.shape[1]) < sum_bytes:
             raise RuntimeError(
                 "Step5 sparse mean cache backing is too small: "
-                f"need={sum_elems}, got={int(backing.shape[1])}"
+                f"need={sum_bytes} bytes, got={int(backing.shape[1])}"
             )
-        mean_cache = backing[:, :sum_elems].view(config.sum_shape)
+        mean_cache = (
+            backing[:, :sum_bytes].view(_MEAN_DTYPE).view(config.sum_shape)
+        )
         active_capacity = self._target_impl._csa_active_region_capacity()
         sum_cache = self._target_impl._get_dsa_tensor_buffer_at_least(
             "csa_shared_sum_cache",

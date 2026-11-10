@@ -10,17 +10,18 @@ through the block table, exactly like upstream.
 
 Semantics pinned against upstream:
 
-* One fp8 (e4m3) summary per *completed* ``region_block_size``-token region,
-  written with the fp32 -> bf16 -> e4m3 double rounding of the CuTe kernels.
+* One summary per *completed* ``region_block_size``-token region, written
+  with the upstream fp32 -> bf16 -> e4m3 double rounding (950 path). A2/A3
+  (910B) cannot lower float -> fp8, so there the cache keeps the bf16 stage
+  of that rounding (selected by the ``A2`` constexpr, see _is_910b).
 * A region being filled keeps its state in a fixed-capacity active slot:
   decode stages raw tokens (``active_token_k/z/valid``) and folds them at
   completion; prefill folds immediately and keeps the running
   numerator/denominator/max (online softmax, one scalar max shared by all
   proxy dims of the region). Both forms are consumed by both kernels.
 * ``active_region_ids`` is the authoritative slot->region map;
-  ``active_slot_by_region`` is a reverse hint that may go stale. Prompt
-  default prefill and decode/verify use the original device allocator;
-  runner prefill uses a separate reserved pool. Allocation failure publishes
+  ``active_slot_by_region`` is a reverse hint that may go stale. Slot
+  allocation is a device-side CAS probe; exhaustion publishes
   ``allocation_success=0`` and the caller fails closed.
 """
 
@@ -30,6 +31,7 @@ import torch
 import triton
 import triton.language as tl
 
+from vllm_ascend.models.step5.dsa_kernels import _is_910b
 from vllm_ascend.worker.step5_csa_slot_manager import CSAMetadata
 
 # Reuse the upstream Triton layout builder unchanged: it is device-agnostic
@@ -56,6 +58,29 @@ def _csa_store_fp8_mean(mean_cache_ptr, offset, value, mask):
     """
     fp8_value = value.to(tl.bfloat16).to(tl.float8e4nv)
     tl.store(mean_cache_ptr + offset, fp8_value, mask=mask)
+
+
+@triton.jit
+def _csa_store_mean(mean_cache_ptr, offset, value, mask):
+    """Store an fp32 mean vector as bf16 (A2/A3 path).
+
+    910B cannot materialise fp8: Triton-Ascend has no float -> fp8 lowering
+    (``unsupported datatype for arith::TruncFOp``), and neither does CANN, so
+    the cache holds bf16 instead of the upstream fp8 e4m3. The value is still
+    rounded through bf16 first, which is the same first step the upstream
+    producer took before its e4m3 narrowing. Selected by the ``A2`` constexpr
+    of the calling kernels; the 950 path keeps ``_csa_store_fp8_mean``.
+    """
+    tl.store(mean_cache_ptr + offset, value.to(tl.bfloat16), mask=mask)
+
+
+@triton.jit
+def _csa_store_mean_dispatch(mean_cache_ptr, offset, value, mask, A2: tl.constexpr):
+    """Select the mean-store dtype variant at compile time (see _is_910b)."""
+    if A2:
+        _csa_store_mean(mean_cache_ptr, offset, value, mask)
+    else:
+        _csa_store_fp8_mean(mean_cache_ptr, offset, value, mask)
 
 
 def _get_num_vector_cores() -> int:
@@ -238,6 +263,7 @@ def _csa_decode_stage_flush_kernel(
     ALLOC_PROBE: tl.constexpr,
     BLOCK_T: tl.constexpr,
     BLOCK_D: tl.constexpr,
+    A2: tl.constexpr,
 ) -> None:
     """One decode token (one row): stage it, or flush the region it completes.
 
@@ -303,13 +329,14 @@ def _csa_decode_stage_flush_kernel(
             0,
             mask=has_slot & (toks < REGION_BLOCK_SIZE),
         )
-        _csa_store_fp8_mean(
+        _csa_store_mean_dispatch(
             mean_cache
             + (region // SUMMARIES_PER_PAGE) * mean_stride_page
             + (region % SUMMARIES_PER_PAGE) * PROXY_DIM,
             dims,
             tl.zeros((BLOCK_D,), dtype=tl.float32),
             dim_mask,
+            A2,
         )
 
     cur_k = tl.load(index_k + row * PROXY_DIM + dims, mask=dim_mask, other=0.0).to(
@@ -369,13 +396,14 @@ def _csa_decode_stage_flush_kernel(
             numerator / tl.maximum(denominator_acc, 1.0e-20),
             0.0,
         )
-        _csa_store_fp8_mean(
+        _csa_store_mean_dispatch(
             mean_cache
             + (region // SUMMARIES_PER_PAGE) * mean_stride_page
             + (region % SUMMARIES_PER_PAGE) * PROXY_DIM,
             dims,
             mean,
             dim_mask,
+            A2,
         )
         # Release the slot: completed regions live only in the page cache.
         tl.store(active_slot_by_region + region, -1)
@@ -493,6 +521,7 @@ def csa_compact_decode_update(
         BLOCK_T=triton.next_power_of_2(int(region_block_size)),
         BLOCK_D=triton.next_power_of_2(int(proxy_dim)),
         num_warps=4,
+        A2=_is_910b(),
     )
 
 
@@ -586,6 +615,7 @@ def _csa_prefill_update_ordered_kernel(
     PROCESS_COMPLETE: tl.constexpr,
     BLOCK_T: tl.constexpr,
     BLOCK_D: tl.constexpr,
+    A2: tl.constexpr,
 ) -> None:
     """Fold scratch region groups with grid collapsed to physical cores.
 
@@ -676,13 +706,14 @@ def _csa_prefill_update_ordered_kernel(
                     )
 
                     if complete:
-                        _csa_store_fp8_mean(
+                        _csa_store_mean_dispatch(
                             mean_cache
                             + (region // SUMMARIES_PER_PAGE) * MEAN_STRIDE_PAGE
                             + (region % SUMMARIES_PER_PAGE) * PROXY_DIM,
                             dims,
                             mean,
                             dim_mask,
+                            A2,
                         )
                         tl.store(active_slot_by_region + region, -1)
                         if has_slot:
@@ -832,7 +863,15 @@ def csa_compact_prefill_update_default(
             BLOCK_T=triton.next_power_of_2(int(region_block_size)),
             BLOCK_D=triton.next_power_of_2(int(proxy_dim)),
             num_warps=4,
+            A2=_is_910b(),
         )
+        # 910B race #1: the two passes share the active-slot pool -- the
+        # complete pass RELEASES slots while the incomplete pass ALLOCATES
+        # them.  NPU same-stream concurrency lets pass 2 start before pass 1
+        # finished releasing -> hang.  Full-stream sync after each pass keeps
+        # them ordered (event-based dependency is the eventual fix).
+        if _is_910b():
+            torch.npu.synchronize()
 
 
 # ---------------------------------------------------------------------------
@@ -1300,6 +1339,7 @@ def _csa_verify_stage_kernel(
     K_ROWS: tl.constexpr,
     BLOCK_T: tl.constexpr,
     BLOCK_D: tl.constexpr,
+    A2: tl.constexpr,
 ) -> None:
     """Stage one request's verify rows in position order; never flush.
 
@@ -1367,13 +1407,14 @@ def _csa_verify_stage_kernel(
                         0,
                         mask=toks < REGION_BLOCK_SIZE,
                     )
-                _csa_store_fp8_mean(
+                _csa_store_mean_dispatch(
                     mean_cache
                     + (region // SUMMARIES_PER_PAGE) * mean_stride_page
                     + (region % SUMMARIES_PER_PAGE) * PROXY_DIM,
                     dims,
                     tl.zeros((BLOCK_D,), dtype=tl.float32),
                     dim_mask,
+                    A2,
                 )
                 # The slot keeps its ownership: staging continues in the
                 # same slot. Nulling it here would force a re-allocation
@@ -1500,13 +1541,16 @@ def _csa_verify_stage_kernel(
                         fold_num / tl.maximum(fold_den, 1.0e-20),
                         0.0,
                     )
-                    _csa_store_fp8_mean(
+                    # A5 原版此处直接 _csa_store_fp8_mean;910B 无 fp8 lowering,
+                    # 按回放的 A2 分发约定走 _csa_store_mean_dispatch。
+                    _csa_store_mean_dispatch(
                         mean_cache
                         + (region // SUMMARIES_PER_PAGE) * mean_stride_page
                         + (region % SUMMARIES_PER_PAGE) * PROXY_DIM,
                         dims,
                         mean,
                         dim_mask,
+                        A2,
                     )
 
 
@@ -1573,6 +1617,7 @@ def csa_verify_stage_update(
         BLOCK_T=triton.next_power_of_2(int(region_block_size)),
         BLOCK_D=triton.next_power_of_2(int(proxy_dim)),
         num_warps=4,
+        A2=_is_910b(),
     )
 
 
@@ -1604,6 +1649,7 @@ def _csa_deferred_flush_kernel(
     ACTIVE_CAPACITY: tl.constexpr,
     BLOCK_T: tl.constexpr,
     BLOCK_D: tl.constexpr,
+    A2: tl.constexpr,
 ) -> None:
     """Flush one request's highest fully-committed region, if any.
 
@@ -1695,13 +1741,14 @@ def _csa_deferred_flush_kernel(
         numerator / tl.maximum(denominator_acc, 1.0e-20),
         0.0,
     )
-    _csa_store_fp8_mean(
+    _csa_store_mean_dispatch(
         mean_cache
         + (region // SUMMARIES_PER_PAGE) * mean_stride_page
         + (region % SUMMARIES_PER_PAGE) * PROXY_DIM,
         dims,
         mean,
         dim_mask,
+        A2,
     )
     # Release the slot: the region now lives only in the page cache.
     tl.store(active_slot_by_region + region, -1)
@@ -1770,4 +1817,5 @@ def csa_deferred_flush(
         BLOCK_T=triton.next_power_of_2(int(region_block_size)),
         BLOCK_D=triton.next_power_of_2(int(staging_k.shape[-1])),
         num_warps=4,
+        A2=_is_910b(),
     )
