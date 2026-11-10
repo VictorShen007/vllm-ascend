@@ -31,21 +31,20 @@ from vllm.models.step5.sparse_summary_cache import (
     step5_sparse_summary_cache_bytes_per_block,
 )
 
-from vllm_ascend.models.step5.dsa_kernels import _is_910b
+from vllm_ascend.device.hardware_profile import (
+    HardwareCapability,
+    get_current_hardware_profile,
+)
 from vllm_ascend.models.step5.summary_kernels import csa_reset_blocks
 
 logger = init_logger(__name__)
 
-# 910B cannot materialise fp8: neither the Triton-Ascend backend nor the CANN
-# ops lower a float -> fp8 conversion ("unsupported datatype for
-# arith::TruncFOp" / "aclnnInplaceCopy failed"), so on A2/A3 the summary mean
-# cache is stored as bfloat16 instead of the upstream fp8 e4m3. bf16 is what
-# the indexer scoring kernel already computes in and is strictly more precise
-# (7 vs 3 mantissa bits). Every element therefore costs 2 bytes instead of 1:
-# the backing tensor stays uint8 and the payload is reinterpreted through
-# ``view(dtype)``. The 950 path keeps the upstream uint8/e4m3 layout exactly.
-_MEAN_DTYPE = torch.bfloat16 if _is_910b() else torch.uint8
-_MEAN_ELEM_BYTES = 2 if _is_910b() else 1
+# fp8 mean cache (950) vs bf16 fallback (910B: no float->fp8 lowering).
+_STEP5_SUPPORTS_FP8_MEAN = get_current_hardware_profile().supports(
+    HardwareCapability.STEP5_FP8_MEAN
+)
+_MEAN_DTYPE = torch.uint8 if _STEP5_SUPPORTS_FP8_MEAN else torch.bfloat16
+_MEAN_ELEM_BYTES = 1 if _STEP5_SUPPORTS_FP8_MEAN else 2
 
 
 @dataclass
