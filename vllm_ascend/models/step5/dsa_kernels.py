@@ -36,6 +36,7 @@ to feed Hopper WGMMA operands from shared memory and Triton chooses its own oper
 layouts. Producer and consumer are both in this file, so the layout is ours to pick.
 """
 
+import os
 
 import torch
 import triton
@@ -317,6 +318,7 @@ def _csa_compress_regions_kernel(
     BLOCK_T: tl.constexpr,
     BLOCK_D: tl.constexpr,
     WRITE_FP32: tl.constexpr,
+    A2: tl.constexpr,
 ) -> None:
     """One program per (region, head): compress a region's tokens into one vector.
 
@@ -361,11 +363,15 @@ def _csa_compress_regions_kernel(
     out = region * stride_summary_region + head * stride_summary_head + dims
     if WRITE_FP32:
         tl.store(summary_ptr + out, summary, mask=dim_ok)
-    # Round through bfloat16 on the way to e4m3, matching the CuTe kernel. Going
-    # straight from fp32 is observably different: bf16 keeps 8 mantissa bits and e4m3
-    # keeps 3, so a value sitting on an e4m3 midpoint can round the other way once bf16
-    # has already moved it. The parity gate compares bytes, so this is not cosmetic.
-    tl.store(mean_ptr + out, summary.to(tl.bfloat16).to(tl.float8e4nv), mask=dim_ok)
+    if A2:
+        # 910B has no float -> fp8 lowering; the cache holds the bf16 stage.
+        tl.store(mean_ptr + out, summary.to(tl.bfloat16), mask=dim_ok)
+    else:
+        # Round through bfloat16 on the way to e4m3, matching the CuTe kernel. Going
+        # straight from fp32 is observably different: bf16 keeps 8 mantissa bits and e4m3
+        # keeps 3, so a value sitting on an e4m3 midpoint can round the other way once bf16
+        # has already moved it. The parity gate compares bytes, so this is not cosmetic.
+        tl.store(mean_ptr + out, summary.to(tl.bfloat16).to(tl.float8e4nv), mask=dim_ok)
 
 
 def csa_region_layout(
@@ -407,7 +413,7 @@ def csa_compress_regions(
         token_start: ``[regions]`` int32, first token of each region.
         token_count: ``[regions]`` int32, tokens present in each region; 0 = skip.
         write_fp32: also produce the fp32 copy. Every vLLM consumer only reads the
-            fp8 tensor; the fp32 one exists for parity attribution, and skipping it
+            bf16 tensor; the fp32 one exists for parity attribution, and skipping it
             saves a full-size zeros allocation per call.
 
     Returns:
@@ -429,11 +435,12 @@ def csa_compress_regions(
 
     regions = int(token_start.numel())
     _, heads, proxy_dim = index_k.shape
-    mean = torch.zeros((regions, heads, proxy_dim), device=index_k.device, dtype=torch.float8_e4m3fn)
+    mean_dtype = torch.bfloat16 if _is_910b() else torch.float8_e4m3fn
+    mean = torch.zeros((regions, heads, proxy_dim), device=index_k.device, dtype=mean_dtype)
     if write_fp32:
         summary = torch.zeros((regions, heads, proxy_dim), device=index_k.device, dtype=torch.float32)
     else:
-        # The fp32 store is compiled out; aliasing the fp8 output keeps the
+        # The fp32 store is compiled out; aliasing the bf16 output keeps the
         # pointer argument valid and the strides correct for the live store.
         summary = mean
 
@@ -453,6 +460,7 @@ def csa_compress_regions(
         BLOCK_T=triton.next_power_of_2(region_size),
         BLOCK_D=triton.next_power_of_2(proxy_dim),
         WRITE_FP32=write_fp32,
+        A2=_is_910b(),
     )
     return (None if not write_fp32 else summary), mean
 
@@ -473,6 +481,7 @@ def _append_regions_kernel(
     stride_summary_region,
     REGION_SIZE: tl.constexpr,
     PROXY_DIM_C: tl.constexpr,
+    A2: tl.constexpr,
 ) -> None:
     """Batched prefill append: compress each request's newly completed regions.
 
@@ -481,8 +490,9 @@ def _append_regions_kernel(
     buffer, the rest in the packed prefill chunk -- and both are read directly,
     so no per-request ``cat``/gather staging tensor is materialized. The
     softmax-weighted-mean body is byte-identical to
-    ``_csa_compress_regions_kernel`` (including the fp32 -> bf16 -> e4m3 double
-    rounding), and the result is stored straight into the fp8 summary cache.
+    ``_csa_compress_regions_kernel`` (the fp32 -> bf16 stage of the upstream
+    fp32 -> bf16 -> e4m3 rounding), and the result is stored straight into the
+    bf16 summary cache.
 
     ``meta`` is an ``[R, >= 7]`` int32 device tensor, per request:
     ``[row, r0, delta, plen, ts, n_regions, q_len]`` where ``r0`` is the first
@@ -534,11 +544,20 @@ def _append_regions_kernel(
         + (r0 + j) * stride_summary_region
         + dims
     )
-    tl.store(
-        summary_ptr + out,
-        summary.to(tl.bfloat16).to(tl.float8e4nv),
-        mask=dims < PROXY_DIM_C,
-    )
+    if A2:
+        # 910B has no float -> fp8 lowering; the cache holds the bf16 stage.
+        tl.store(
+            summary_ptr + out,
+            summary.to(tl.bfloat16),
+            mask=dims < PROXY_DIM_C,
+        )
+    else:
+        # Upstream fp32 -> bf16 -> e4m3 double rounding, matching the CuTe kernel.
+        tl.store(
+            summary_ptr + out,
+            summary.to(tl.bfloat16).to(tl.float8e4nv),
+            mask=dims < PROXY_DIM_C,
+        )
 
 
 @triton.jit
@@ -630,6 +649,7 @@ def append_regions(
         summary.stride(1),
         REGION_SIZE=region_size,
         PROXY_DIM_C=proxy_dim,
+        A2=_is_910b(),
     )
 
 
@@ -661,7 +681,20 @@ def write_pending_tail(
 
 
 def quantize_activations_e4m3(tensor: torch.Tensor) -> torch.Tensor:
-    """Torch device-side conversion preserves the deployed e4m3 rounding."""
+    """Narrow the indexer query to e4m3 (950) or keep bf16 (A2/A3).
+
+    Upstream (950) narrows to e4m3 via the torch device-side conversion,
+    which preserves the deployed e4m3 rounding. 910B cannot lower float ->
+    fp8 (neither Triton-Ascend nor CANN), and the scoring kernel casts its
+    operands to bf16 anyway, so on A2 the query is left in bf16 -- which is
+    also strictly more precise (7 vs 3 mantissa bits).
+    """
+    if _is_910b():
+        raise RuntimeError(
+            "quantize_activations_e4m3 is not available on 910B: no "
+            "float -> fp8 lowering. The indexer scoring path keeps its "
+            "query in bfloat16 instead."
+        )
     return tensor.to(torch.float8_e4m3fn)
 
 
@@ -705,6 +738,7 @@ def _prepare_indexer_segments(
     token_req_ptr, segments_ptr, counts_ptr, total_tokens, stride_req,
     GROUPS: tl.constexpr, CHUNK_ROWS: tl.constexpr,
     SEGMENT_STRIDE: tl.constexpr, BLOCK_SCAN: tl.constexpr,
+    A2: tl.constexpr,
 ):
     """Compact request-run boundaries independently within each Q chunk."""
     chunk = tl.program_id(0)
@@ -716,12 +750,26 @@ def _prepare_indexer_segments(
         local_rows = offset + lanes
         rows = chunk * CHUNK_ROWS + local_rows
         live = (local_rows < CHUNK_ROWS) & (rows < total_tokens * GROUPS)
-        owners = tl.load(token_req_ptr + (rows % total_tokens).to(tl.int64) * stride_req,
-                         mask=live, other=-1)
-        previous = tl.load(
-            token_req_ptr + ((rows - 1) % total_tokens).to(tl.int64) * stride_req,
-            mask=live & (local_rows > 0), other=-1,
-        )
+        if A2:
+            # 910B: masked gather loads miscompile to segfault (T=1 decode
+            # shapes), same triton-ascend bug class as the same-battle line's
+            # issue #5. Unmasked load with in-bounds indices + tl.where.
+            owner_idx = (rows % total_tokens).to(tl.int64)
+            owners_raw = tl.load(token_req_ptr + owner_idx * stride_req)
+            owners = tl.where(live, owners_raw, -1)
+            prev_idx = (tl.maximum(rows - 1, 0) % total_tokens).to(tl.int64)
+            previous_raw = tl.load(token_req_ptr + prev_idx * stride_req)
+            previous = tl.where(live & (local_rows > 0), previous_raw, -1)
+        else:
+            # 950 (upstream): masked gather loads, verbatim.
+            owners = tl.load(
+                token_req_ptr + (rows % total_tokens).to(tl.int64) * stride_req,
+                mask=live, other=-1,
+            )
+            previous = tl.load(
+                token_req_ptr + ((rows - 1) % total_tokens).to(tl.int64) * stride_req,
+                mask=live & (local_rows > 0), other=-1,
+            )
         starts = live & ((local_rows == 0) | (owners != previous))
         boundaries = starts | (rows == end)
         ranks = tl.cumsum(boundaries.to(tl.int32)) + count
@@ -816,15 +864,16 @@ def indexer_logits_paged(
     summaries_per_page: int,
     block_k: int = 128,
 ) -> torch.Tensor:
-    """Score Q[T,G,H,D] against paged e4m3 summaries, with signed weights[T,G,H].
+    """Score Q[T,G,H,D] against paged bf16 summaries, with signed weights[T,G,H].
 
     Cache: [physical_pages, summaries_per_page, 1, D], arbitrary page stride.
     Page table: [requests, logical_pages], -1 means unmapped. token_to_req[T]
     selects each token's request. Output is group-major [G*T, R] by default,
     with row g*out_q_stride+t (out_q_stride defaults to T).
 
-    Q is quantized to e4m3 and packed with weights in [G,T,H] order so score
-    tiles can be stored contiguously. A Vector preprocessing kernel resolves
+    Q is packed with weights in [G,T,H] order so score tiles can be stored
+    contiguously (upstream narrows Q to e4m3 first; 910B keeps it in bf16).
+    A Vector preprocessing kernel resolves
     logical pages, widens to BF16 and zeros missing/tail rows once. The prepared
     cache is padded to whole K tiles and loaded directly into L1. A second
     preparation pass records consecutive request segments within each Q chunk,
@@ -861,42 +910,84 @@ def indexer_logits_paged(
     chunk_rows = triton.cdiv(num_q_tiles, q_chunks) * (block_m // compute_heads)
     q_chunks = triton.cdiv(total_tokens * groups, chunk_rows)
     grid = (num_k_blocks * q_chunks,)
-    index_q = quantize_activations_e4m3(index_q).permute(1, 0, 2, 3).contiguous()
+    if _is_910b():
+        # The upstream e4m3 query quantization is skipped: 910B cannot lower
+        # float -> fp8 and the scoring kernel casts to bf16 regardless. Padding
+        # is therefore in bf16 ELEMENT units (no uint8 byte view, as 2
+        # bytes/element would make the byte-view reshape below wrong).
+        index_q = index_q.permute(1, 0, 2, 3).contiguous()
+    else:
+        # 950 (upstream): e4m3 quantize + byte-view padding, verbatim.
+        index_q = quantize_activations_e4m3(index_q).permute(1, 0, 2, 3).contiguous()
     weights = weights.permute(1, 0, 2).contiguous()
-    if compute_heads != heads_per_group or compute_dim != proxy_dim:
-        index_q = torch.nn.functional.pad(
-            index_q.view(torch.uint8),
-            (0, compute_dim - proxy_dim, 0, compute_heads - heads_per_group),
-        ).view(torch.float8_e4m3fn)
-    if compute_heads != heads_per_group:
-        weights = torch.nn.functional.pad(weights, (0, compute_heads - heads_per_group))
-    extra_rows = block_m - compute_heads
-    if extra_rows:
-        index_q = torch.nn.functional.pad(
-            index_q.view(torch.uint8).reshape(-1, compute_dim), (0, 0, 0, extra_rows),
-        ).view(torch.float8_e4m3fn)
-        weights = torch.nn.functional.pad(weights.reshape(-1), (0, extra_rows))
+    if _is_910b():
+        if compute_heads != heads_per_group or compute_dim != proxy_dim:
+            index_q = torch.nn.functional.pad(
+                index_q,
+                (0, compute_dim - proxy_dim, 0, compute_heads - heads_per_group),
+            )
+        if compute_heads != heads_per_group:
+            weights = torch.nn.functional.pad(weights, (0, compute_heads - heads_per_group))
+        extra_rows = block_m - compute_heads
+        if extra_rows:
+            index_q = torch.nn.functional.pad(
+                index_q.reshape(-1, compute_dim), (0, 0, 0, extra_rows),
+            )
+            weights = torch.nn.functional.pad(weights.reshape(-1), (0, extra_rows))
+    else:
+        # 950 (upstream): uint8 byte-view padding, verbatim.
+        if compute_heads != heads_per_group or compute_dim != proxy_dim:
+            index_q = torch.nn.functional.pad(
+                index_q.view(torch.uint8),
+                (0, compute_dim - proxy_dim, 0, compute_heads - heads_per_group),
+            ).view(torch.float8_e4m3fn)
+        if compute_heads != heads_per_group:
+            weights = torch.nn.functional.pad(weights, (0, compute_heads - heads_per_group))
+        extra_rows = block_m - compute_heads
+        if extra_rows:
+            index_q = torch.nn.functional.pad(
+                index_q.view(torch.uint8).reshape(-1, compute_dim), (0, 0, 0, extra_rows),
+            ).view(torch.float8_e4m3fn)
+            weights = torch.nn.functional.pad(weights.reshape(-1), (0, extra_rows))
     padded_rows = triton.cdiv(seq_k, block_k) * block_k
     prepared_cache = torch.empty(
         (num_requests, padded_rows, block_d), device=mean_cache.device, dtype=torch.bfloat16,
     )
     key_valid = torch.empty((num_requests, padded_rows), device=mean_cache.device, dtype=torch.int32)
-    _prepare_indexer_cache[(triton.cdiv(padded_rows, 256), num_requests)](
+    # BLOCK_R is 64 rather than the upstream 256 on A2/A3: the cache is bf16
+    # there instead of fp8, so a BLOCK_R x BLOCK_D tile costs twice the UB.
+    # 64 x 256 bf16 is 32 KiB; 128 x 256 already overflowed the 192 KiB UB once
+    # the kernel's other buffers were counted. The 950 fp8 cache keeps the
+    # upstream 256.
+    _PREP_BLOCK_R = 64 if _is_910b() else 256
+    _prepare_indexer_cache[(triton.cdiv(padded_rows, _PREP_BLOCK_R), num_requests)](
         mean_cache, block_table, prepared_cache, key_valid,
         seq_k, padded_rows, int(block_table.shape[1]),
         mean_cache.stride(0), mean_cache.stride(1), mean_cache.stride(3),
         block_table.stride(0), block_table.stride(1),
         SUMMARIES_PER_PAGE=int(summaries_per_page), PROXY_DIM=proxy_dim,
-        HAS_CACHE=mean_cache.shape[0] > 0, BLOCK_R=256, BLOCK_D=block_d,
+        HAS_CACHE=mean_cache.shape[0] > 0, BLOCK_R=_PREP_BLOCK_R, BLOCK_D=block_d,
         compile_mode = "simd",
     )
+    # 910B: the NPU scheduler runs consecutive same-stream kernels CONCURRENTLY
+    # (unlike CUDA's strict ordering).  _prepare_indexer_cache writes
+    # prepared_cache / key_valid, _prepare_indexer_segments writes
+    # segments/counts, and _indexer_logits_kernel reads all of them -- without
+    # a sync the consumer can start before the producers finish (same-battle
+    # race #2: hangs / vector core timeouts).  Full-stream sync at each
+    # boundary; event-based dependency is the eventual fix.
+    if _is_910b():
+        torch.npu.synchronize()
     segment_stride = triton.next_power_of_2(chunk_rows + 1)
     segments = torch.empty((q_chunks, segment_stride), device=index_q.device, dtype=torch.int32)
     segment_counts = torch.empty((q_chunks,), device=index_q.device, dtype=torch.int32)
     _prepare_indexer_segments[(q_chunks,)](
         token_to_req, segments, segment_counts, total_tokens, token_to_req.stride(0),
         GROUPS=groups, CHUNK_ROWS=chunk_rows, SEGMENT_STRIDE=segment_stride, BLOCK_SCAN=min(512, segment_stride),
+        A2=_is_910b(),
     )
+    if _is_910b():
+        torch.npu.synchronize()
     _indexer_logits_kernel[grid](
         index_q, prepared_cache, weights, out, key_valid, token_to_req,
         segments, segment_counts, total_tokens, seq_k, padded_rows,
@@ -1027,6 +1118,7 @@ def _region_topk_pack_kernel(
     SUB_ROWS: tl.constexpr,
     BLOCK_R: tl.constexpr,
     BLOCK_TOPK: tl.constexpr,
+    A2: tl.constexpr,
 ) -> None:
     """Select the top-``topk`` visible regions of one row and pack them.
 
@@ -1082,71 +1174,99 @@ def _region_topk_pack_kernel(
         # Ordered-float keys (2-D)
         bits = scores.to(tl.int32, bitcast=True)
         keys_i32 = bits ^ ((bits >> 31) & 0x7FFFFFFF)
-        keys_16 = tl.where(live, keys_i32 >> 16, -2147483648)
 
-        # Phase 1: per-row binary search on upper 16 bits.
-        # 14 iterations narrow the range to ≤ 4, then resolve the
-        # residual 4-candidate uncertainty with parallel counts that
-        # have no sequential dependency on each other.
-        lo = tl.full((SUB_ROWS,), -32768, dtype=tl.int32)
-        hi = tl.full((SUB_ROWS,), 32767, dtype=tl.int32)
-        for _bs in tl.static_range(14):
-            mid = (lo + hi + 1) >> 1
-            count_geq = tl.sum((keys_16 >= mid[:, None]).to(tl.int32), axis=1)
-            ge_topk = count_geq >= topk
-            lo = tl.where(ge_topk, mid, lo)
-            hi = tl.where(ge_topk, hi, mid - 1)
+        if A2:
+            # 910B (A2 backend): the 14+16 two-phase search miscompiles
+            # (repro/r10: 15/16 slots wrong).  This arm keeps only the pattern
+            # that compiles correctly -- a reduction driving scalar loop
+            # variables -- via a 32-round full-key binary search with an
+            # overflow-free midpoint (repro/r9m).  Selection and packing
+            # semantics are identical to the 950 arm below.
+            keys_search = tl.where(live, keys_i32, -2147483648)
 
-        # Resolve residual: check 4 candidates (lo, lo+1, lo+2, lo+3)
-        c0 = tl.sum((keys_16 >= lo[:, None]).to(tl.int32), axis=1)
-        c1 = tl.sum((keys_16 >= (lo + 1)[:, None]).to(tl.int32), axis=1)
-        c2 = tl.sum((keys_16 >= (lo + 2)[:, None]).to(tl.int32), axis=1)
-        c3 = tl.sum((keys_16 >= (lo + 3)[:, None]).to(tl.int32), axis=1)
-        threshold_16 = tl.where(c3 >= topk, lo + 3,
-                       tl.where(c2 >= topk, lo + 2,
-                       tl.where(c1 >= topk, lo + 1, lo)))
-        count_geq = tl.where(c3 >= topk, c3,
-                    tl.where(c2 >= topk, c2,
-                    tl.where(c1 >= topk, c1, c0)))
+            lo = tl.full((SUB_ROWS,), -2147483648, dtype=tl.int32)
+            hi = tl.full((SUB_ROWS,), 2147483647, dtype=tl.int32)
+            for _bs in tl.static_range(32):
+                f = (lo >> 1) + (hi >> 1) + ((lo & 1) & (hi & 1))
+                mid = f + 1
+                count_geq = tl.sum((keys_search >= mid[:, None]).to(tl.int32), axis=1)
+                ge_topk = count_geq >= topk
+                lo = tl.where(ge_topk, mid, lo)
+                hi = tl.where(ge_topk, hi, mid - 1)
+            threshold_key = lo
 
-        ge_threshold = keys_16 >= threshold_16[:, None]
-
-        # Phase 2: tie-breaking.  Dead lanes hold key INT32_MIN, so
-        # ``count_geq`` never exceeds the live-lane count; with
-        # ``BLOCK_R <= topk`` the tie-break is provably unreachable and is
-        # folded away at compile time.  At wider tiles it is computed
-        # unconditionally: triton-ascend 3.6.0 miscompiles this inner binary
-        # search when it sits behind a runtime scalar guard -- the
-        # never-executed branch body corrupts ``selected`` at the join
-        # (observed at BLOCK_R=128), so no runtime ``if`` may wrap it.
-        if BLOCK_R > topk:
-            in_bucket = keys_16 == threshold_16[:, None]
-            bucket_count = tl.sum(in_bucket.to(tl.int32), axis=1)
-            remaining = topk - (count_geq - bucket_count)
-            bucket_keys = tl.where(in_bucket, keys_i32, -2147483648)
-            lo32 = threshold_16 << 16
-            hi32 = (threshold_16 << 16) | 0xFFFF
-            for _ in tl.static_range(16):
-                mid = lo32 + ((hi32 - lo32 + 1) >> 1)
-                cnt = tl.sum((bucket_keys >= mid[:, None]).to(tl.int32), axis=1)
-                ge_rem = cnt >= remaining
-                lo32 = tl.where(ge_rem, mid, lo32)
-                hi32 = tl.where(ge_rem, hi32, mid - 1)
-            threshold_key = lo32
-            # ``live`` is load-bearing here: dead lanes hold score 0.0 (key 0),
-            # which compares greater than any negative threshold and would
-            # otherwise be counted and scattered into the selection.
             greater = live & (keys_i32 > threshold_key[:, None])
             tied = live & (keys_i32 == threshold_key[:, None])
             count_greater = tl.sum(greater.to(tl.int32), axis=1)
             needed = topk - count_greater
             tied_rank = tl.cumsum(tied.to(tl.int32), axis=1) - 1
-            selected_tie = greater | (tied & (tied_rank < needed[:, None]))
-            need_tiebreak = count_geq > topk
-            selected = tl.where(need_tiebreak[:, None], selected_tie, ge_threshold)
+            selected = greater | (tied & (tied_rank < needed[:, None]))
         else:
-            selected = ge_threshold
+            # 950: the original two-phase search, unchanged from upstream.
+            keys_16 = tl.where(live, keys_i32 >> 16, -2147483648)
 
+            # Phase 1: per-row binary search on upper 16 bits.
+            # 14 iterations narrow the range to ≤ 4, then resolve the
+            # residual 4-candidate uncertainty with parallel counts that
+            # have no sequential dependency on each other.
+            lo = tl.full((SUB_ROWS,), -32768, dtype=tl.int32)
+            hi = tl.full((SUB_ROWS,), 32767, dtype=tl.int32)
+            for _bs in tl.static_range(14):
+                mid = (lo + hi + 1) >> 1
+                count_geq = tl.sum((keys_16 >= mid[:, None]).to(tl.int32), axis=1)
+                ge_topk = count_geq >= topk
+                lo = tl.where(ge_topk, mid, lo)
+                hi = tl.where(ge_topk, hi, mid - 1)
+
+            # Resolve residual: check 4 candidates (lo, lo+1, lo+2, lo+3)
+            c0 = tl.sum((keys_16 >= lo[:, None]).to(tl.int32), axis=1)
+            c1 = tl.sum((keys_16 >= (lo + 1)[:, None]).to(tl.int32), axis=1)
+            c2 = tl.sum((keys_16 >= (lo + 2)[:, None]).to(tl.int32), axis=1)
+            c3 = tl.sum((keys_16 >= (lo + 3)[:, None]).to(tl.int32), axis=1)
+            threshold_16 = tl.where(c3 >= topk, lo + 3,
+                           tl.where(c2 >= topk, lo + 2,
+                           tl.where(c1 >= topk, lo + 1, lo)))
+            count_geq = tl.where(c3 >= topk, c3,
+                        tl.where(c2 >= topk, c2,
+                        tl.where(c1 >= topk, c1, c0)))
+
+            ge_threshold = keys_16 >= threshold_16[:, None]
+
+            # Phase 2: tie-breaking.  Dead lanes hold key INT32_MIN, so
+            # ``count_geq`` never exceeds the live-lane count; with
+            # ``BLOCK_R <= topk`` the tie-break is provably unreachable and is
+            # folded away at compile time.  At wider tiles it is computed
+            # unconditionally: triton-ascend 3.6.0 miscompiles this inner binary
+            # search when it sits behind a runtime scalar guard -- the
+            # never-executed branch body corrupts ``selected`` at the join
+            # (observed at BLOCK_R=128), so no runtime ``if`` may wrap it.
+            if BLOCK_R > topk:
+                in_bucket = keys_16 == threshold_16[:, None]
+                bucket_count = tl.sum(in_bucket.to(tl.int32), axis=1)
+                remaining = topk - (count_geq - bucket_count)
+                bucket_keys = tl.where(in_bucket, keys_i32, -2147483648)
+                lo32 = threshold_16 << 16
+                hi32 = (threshold_16 << 16) | 0xFFFF
+                for _ in tl.static_range(16):
+                    mid = lo32 + ((hi32 - lo32 + 1) >> 1)
+                    cnt = tl.sum((bucket_keys >= mid[:, None]).to(tl.int32), axis=1)
+                    ge_rem = cnt >= remaining
+                    lo32 = tl.where(ge_rem, mid, lo32)
+                    hi32 = tl.where(ge_rem, hi32, mid - 1)
+                threshold_key = lo32
+                # ``live`` is load-bearing here: dead lanes hold score 0.0 (key 0),
+                # which compares greater than any negative threshold and would
+                # otherwise be counted and scattered into the selection.
+                greater = live & (keys_i32 > threshold_key[:, None])
+                tied = live & (keys_i32 == threshold_key[:, None])
+                count_greater = tl.sum(greater.to(tl.int32), axis=1)
+                needed = topk - count_greater
+                tied_rank = tl.cumsum(tied.to(tl.int32), axis=1) - 1
+                selected_tie = greater | (tied & (tied_rank < needed[:, None]))
+                need_tiebreak = count_geq > topk
+                selected = tl.where(need_tiebreak[:, None], selected_tie, ge_threshold)
+            else:
+                selected = ge_threshold
         # Packing (2-D, deferred until after selection to reduce register
         # pressure during the binary search).
         all_pages = tl.load(
@@ -1582,6 +1702,7 @@ def _select_pack_kernel(
     SUB_ROWS: tl.constexpr,
     BLOCK_R: tl.constexpr,
     BLOCK_TOPK: tl.constexpr,
+    A2: tl.constexpr,
 ) -> None:
     """Select and pack regions using a pre-computed threshold, tiling over regions.
 
@@ -1660,11 +1781,24 @@ def _select_pack_kernel(
             # Scatter store (2-D, with cross-tile running offset)
             local_positions = tl.cumsum(selected.to(tl.int32), axis=1) - 1
             global_positions = output_offset[:, None] + local_positions
-            tl.store(
-                out_ptr + sub_rows[:, None] * stride_out_row + global_positions,
-                packed,
-                mask=selected & (global_positions < topk),
-            )
+            if A2:
+                # 910B: a dynamic comparison inside the store mask miscompiles
+                # (MLIR SmallVector assert, same-battle issue #6).  Move the
+                # bound out of the mask: clamp the index instead -- ``selected``
+                # yields at most topk entries per row, so the clamp never fires.
+                _pos = tl.minimum(global_positions, topk - 1)
+                tl.store(
+                    out_ptr + sub_rows[:, None] * stride_out_row + _pos,
+                    packed,
+                    mask=selected,
+                )
+            else:
+                # 950: original store, unchanged from upstream.
+                tl.store(
+                    out_ptr + sub_rows[:, None] * stride_out_row + global_positions,
+                    packed,
+                    mask=selected & (global_positions < topk),
+                )
 
             tied_seen += tl.sum(tied.to(tl.int32), axis=1)
             output_offset += tl.sum(selected.to(tl.int32), axis=1)
@@ -1686,6 +1820,7 @@ def _select_ids_kernel(
     SUB_ROWS: tl.constexpr,
     BLOCK_R: tl.constexpr,
     BLOCK_TOPK: tl.constexpr,
+    A2: tl.constexpr,
 ) -> None:
     """Select logical region ids using a pre-computed threshold, tiling over regions.
 
@@ -1741,11 +1876,25 @@ def _select_ids_kernel(
 
             local_positions = tl.cumsum(selected.to(tl.int32), axis=1) - 1
             global_positions = output_offset[:, None] + local_positions
-            tl.store(
-                out_ptr + sub_rows[:, None] * stride_out_row + global_positions,
-                regions,
-                mask=selected & (global_positions < topk),
-            )
+            if A2:
+                # 910B: the [BLOCK_R] value cannot broadcast onto the 2-D
+                # pointer (rank mismatch) and the dynamic mask comparison
+                # miscompiles (issue #6) -- clamp the index instead; selected
+                # yields at most topk entries per row, so the clamp never
+                # actually fires.
+                _pos = tl.minimum(global_positions, topk - 1)
+                tl.store(
+                    out_ptr + sub_rows[:, None] * stride_out_row + _pos,
+                    regions[None, :],
+                    mask=selected,
+                )
+            else:
+                # 950: original store, unchanged from upstream.
+                tl.store(
+                    out_ptr + sub_rows[:, None] * stride_out_row + global_positions,
+                    regions,
+                    mask=selected & (global_positions < topk),
+                )
 
             tied_seen += tl.sum(tied.to(tl.int32), axis=1)
             output_offset += tl.sum(selected.to(tl.int32), axis=1)
@@ -1764,6 +1913,7 @@ def _region_topk_ids_kernel(
     BLOCK_ROWS: tl.constexpr,
     BLOCK_R: tl.constexpr,
     BLOCK_TOPK: tl.constexpr,
+    A2: tl.constexpr,
 ) -> None:
     """Select the top-``topk`` visible regions and emit **logical ids**, ascending.
 
@@ -1802,41 +1952,63 @@ def _region_topk_ids_kernel(
 
         bits = scores.to(tl.int32, bitcast=True)
         keys_i32 = tl.where(scores < 0.0, bits ^ 0x7FFFFFFF, bits & 0x7FFFFFFF)
-        keys_16 = (keys_i32 >> 16).to(tl.int32)
-        lo = tl.full([], -32768, dtype=tl.int32)
-        hi = tl.full([], 32767, dtype=tl.int32)
-        for _ in tl.static_range(16):
-            mid = (lo + hi + 1) >> 1
-            count_geq = tl.sum((live & (keys_16 >= mid)).to(tl.int32))
-            if count_geq >= topk:
-                lo = mid
-            else:
-                hi = mid - 1
-        threshold_16 = lo
-        greater = live & (keys_16 > threshold_16)
-        count_greater = tl.sum(greater.to(tl.int32))
-        remaining = topk - count_greater
-        in_bucket = live & (keys_16 == threshold_16)
-        bucket_count = tl.sum(in_bucket.to(tl.int32))
-        if remaining >= bucket_count:
-            greater = greater | in_bucket
-            tied = tl.zeros_like(greater)
-        else:
-            lo32 = threshold_16 << 16
-            hi32 = (threshold_16 << 16) | 0xFFFF
-            for _ in tl.static_range(16):
-                mid = lo32 + ((hi32 - lo32 + 1) >> 1)
-                count_geq = tl.sum(
-                    (in_bucket & (keys_i32 >= mid)).to(tl.int32)
-                )
-                if count_geq >= remaining:
-                    lo32 = mid
+
+        if A2:
+            # 910B (A2 backend): the original two-phase search assigns
+            # tensors on both arms of a runtime scalar branch (vector phi,
+            # repro/r9d) and selects vectors by scalar tl.where (repro/r9l) --
+            # both miscompile.  A single 32-round full-key search with an
+            # overflow-free midpoint (repro/r9m) keeps only the correct
+            # patterns; 950 takes the original two-phase search below.
+            lo = tl.full([], -2147483648, dtype=tl.int32)
+            hi = tl.full([], 2147483647, dtype=tl.int32)
+            for _ in tl.static_range(32):
+                f = (lo >> 1) + (hi >> 1) + ((lo & 1) & (hi & 1))
+                mid = f + 1
+                count_geq = tl.sum((live & (keys_i32 >= mid)).to(tl.int32))
+                if count_geq >= topk:
+                    lo = mid
                 else:
-                    hi32 = mid - 1
-            threshold_key = lo32
+                    hi = mid - 1
+            threshold_key = lo
             greater = live & (keys_i32 > threshold_key)
             tied = live & (keys_i32 == threshold_key)
-
+        else:
+            # 950: the original two-phase search, unchanged from upstream.
+            keys_16 = (keys_i32 >> 16).to(tl.int32)
+            lo = tl.full([], -32768, dtype=tl.int32)
+            hi = tl.full([], 32767, dtype=tl.int32)
+            for _ in tl.static_range(16):
+                mid = (lo + hi + 1) >> 1
+                count_geq = tl.sum((live & (keys_16 >= mid)).to(tl.int32))
+                if count_geq >= topk:
+                    lo = mid
+                else:
+                    hi = mid - 1
+            threshold_16 = lo
+            greater = live & (keys_16 > threshold_16)
+            count_greater = tl.sum(greater.to(tl.int32))
+            remaining = topk - count_greater
+            in_bucket = live & (keys_16 == threshold_16)
+            bucket_count = tl.sum(in_bucket.to(tl.int32))
+            if remaining >= bucket_count:
+                greater = greater | in_bucket
+                tied = tl.zeros_like(greater)
+            else:
+                lo32 = threshold_16 << 16
+                hi32 = (threshold_16 << 16) | 0xFFFF
+                for _ in tl.static_range(16):
+                    mid = lo32 + ((hi32 - lo32 + 1) >> 1)
+                    count_geq = tl.sum(
+                        (in_bucket & (keys_i32 >= mid)).to(tl.int32)
+                    )
+                    if count_geq >= remaining:
+                        lo32 = mid
+                    else:
+                        hi32 = mid - 1
+                threshold_key = lo32
+                greater = live & (keys_i32 > threshold_key)
+                tied = live & (keys_i32 == threshold_key)
         remaining = topk - tl.sum(greater.to(tl.int32))
         tied_rank = tl.cumsum(tied.to(tl.int32), axis=0) - 1
         selected = greater | (tied & (tied_rank < remaining))
@@ -1847,6 +2019,106 @@ def _region_topk_ids_kernel(
             regions,
             mask=selected & (positions < topk),
         )
+
+
+# --- A2 / original-path dispatch -------------------------------------------
+# Which generation runs which code shape.  This is NOT a support list; it is
+# the measured applicability of the A2 workaround, and the growth policy is
+# written down instead of being guessed at per release:
+#
+#   _GOOD_SOC_PREFIXES generations where the original backend is verified
+#                      (Ascend 950 today): original paths, upstream
+#                      performance.
+#   anything else      A2 branches -- the known-bugged generations (A2 =
+#                      Ascend910B*, c220 core; A3 = Ascend910_93xx, c100
+#                      core, same-family backend) are history that never
+#                      grows, and every future generation lands here by
+#                      default: fail-safe, because miscompiles are silent,
+#                      an unregistered generation may only run slower, never
+#                      silently wrong.
+#
+# When a new generation (960/970, ...) arrives: if its original backend is
+# verified correct, add its prefix to _GOOD_SOC_PREFIXES -- one data line, no
+# dispatch logic changes.  Before that verification exists, do nothing; the
+# default already keeps it correct.  Sites that must flip a device without a
+# code change set VLLM_STEP5_DSA_A2=1 (force A2 branches) / =0 (force
+# original); triton-ascend's native TRITON_ASCEND_ARCH pins the triton target
+# itself.
+_GOOD_SOC_PREFIXES = ("Ascend910_95", "Ascend950")
+_A2_OVERRIDE_ENV = "VLLM_STEP5_DSA_A2"
+
+_IS_A2: bool | None = None
+
+
+def _is_910b() -> bool:
+    """True -> run the A2-safe kernel branches (table above).
+
+    A2 codegen bugs (repro/r9d, r9l, r10): a runtime scalar branch that
+    assigns tensors on both arms (vector phi), scalar-``tl.where`` vector
+    selection, and a dynamic comparison inside a store mask (issue #6) all
+    miscompile on the triton-ascend 3.2.2 A2 backend -- the same source
+    compiles correctly on Ascend 950.  The affected kernels carry an
+    ``A2: tl.constexpr`` flag that switches to the A2-safe search/store
+    shape; 950 keeps the original paths byte-identical to upstream.  Also
+    routes the 4096-8192 region width to the tiled ``_find_threshold_kernel``
+    to stay inside the A2 UB budget (repro/r4, known issue 1).
+
+    Dispatch reads the soc arch once and caches; ``VLLM_STEP5_DSA_A2``
+    overrides the dispatch outright (1/0, true/false).  Unregistered arch
+    falls on the safe side (A2 arm): a false positive costs a slower kernel
+    while a false negative returns wrong results.
+    """
+    global _IS_A2
+    if _IS_A2 is not None:
+        return _IS_A2
+    _env = os.environ.get(_A2_OVERRIDE_ENV, "").strip().lower()
+    if _env:
+        _IS_A2 = _env not in ("0", "false")
+        return _IS_A2
+    try:
+        import triton.runtime as _rt
+        arch = _rt.driver.active.get_current_target().arch
+    except Exception:
+        arch = ""
+    arch = arch if isinstance(arch, str) else ""
+    # 950 (Ascend910_95xx / Ascend950 marketing name) is the only generation
+    # verified on the original paths; A2/A3 prefixes and every unregistered
+    # generation take the A2 branches.
+    _IS_A2 = not arch.startswith(_GOOD_SOC_PREFIXES)
+    return _IS_A2
+
+
+def region_topk_ids_torch(
+    logits: torch.Tensor,
+    lengths: torch.Tensor,
+    *,
+    topk: int,
+) -> torch.Tensor:
+    """torch/CANN reference for :func:`region_topk_ids` (910B fallback).
+
+    Semantics match the docstring of ``_region_topk_ids_kernel``: top-``topk`` visible
+    regions by score, ties broken by ascending region id, ``-1`` padding the tail,
+    exactly ``min(topk, visible)`` valid slots per row.
+    """
+    rows, seq_regions = logits.shape
+    valid = (
+        torch.arange(seq_regions, device=logits.device, dtype=torch.int32).unsqueeze(0)
+        < lengths.to(torch.int32).unsqueeze(1)
+    )
+    scores = logits.masked_fill(~valid, float("-inf"))
+    k = min(topk, seq_regions)
+    # sort by (-score, id): stable sort on ids after ordering by score
+    _, order = torch.sort(-scores, dim=-1, stable=True)
+    out = torch.full((rows, topk), -1, device=logits.device, dtype=torch.int32)
+    take = min(k, topk)
+    sel = order[:, :take]
+    out[:, :take] = sel
+    # re-ascending like the kernel: scatter by rank of id
+    sel_sorted = torch.sort(sel, dim=-1).values
+    keep = valid.gather(1, sel_sorted)
+    sel_sorted = torch.where(keep, sel_sorted, torch.full_like(sel_sorted, -1))
+    # rows where visible < topk leave -1 tail; rows where visible >= topk are full
+    return sel_sorted
 
 
 def region_topk_ids(
@@ -1906,6 +2178,9 @@ def region_topk_ids(
         SUB_ROWS = min(BLOCK_ROWS, max(1, 4096 // BLOCK_R))
 
         grid = (triton.cdiv(rows, BLOCK_ROWS),)
+        # 910B: the A2 backend miscompiles the original store (dynamic mask
+        # comparison / 1-D value broadcast, issue #6) -> A2 branch of the same
+        # kernel clamps the scatter index; 950: original store unchanged.
         _select_ids_kernel[grid](
             logits,
             lengths,
@@ -1921,26 +2196,41 @@ def region_topk_ids(
             SUB_ROWS=SUB_ROWS,
             BLOCK_R=BLOCK_R,
             BLOCK_TOPK=BLOCK_TOPK,
+            A2=_is_910b(),
         )
     elif pow2_regions > 4096:
-        # --- Load-once binary-search path (4096 < seq_regions <= 8192) --------
-        # The load-once bin_search kernel uses signed comparison on keys_16,
-        # correctly handling mixed-sign scores (unlike the histogram kernel
-        # whose unsigned byte ordering breaks for negative scores).
-        # BLOCK_R covers the full row, so no truncation.
+        # --- Threshold search (4096 < seq_regions <= 8192) -------------------
+        # 950 (original): load-once bin_search kernel, BLOCK_R covers the full
+        # row.  910B: that shape exceeds the A2 backend's UB budget (repro/r4,
+        # known issue 1 -- 1.84 Mbits needed vs 1.57 Mbits available), so the
+        # tiled ``_find_threshold_kernel`` (BLOCK_R=4096, loops over region
+        # sub-tiles) is used instead.  Selection logic is shared below.
         threshold_key = torch.empty((rows,), device=logits.device, dtype=torch.int32)
         needed = torch.empty((rows,), device=logits.device, dtype=torch.int32)
-        _find_threshold_kernel_bin_search[(rows,)](
-            logits,
-            lengths,
-            threshold_key,
-            needed,
-            rows,
-            seq_regions,
-            logits.stride(0),
-            topk=topk,
-            BLOCK_R=min(pow2_regions, 8192),
-        )
+        if _is_910b():
+            _find_threshold_kernel[(rows,)](
+                logits,
+                lengths,
+                threshold_key,
+                needed,
+                rows,
+                seq_regions,
+                logits.stride(0),
+                topk=topk,
+                BLOCK_R=4096,
+            )
+        else:
+            _find_threshold_kernel_bin_search[(rows,)](
+                logits,
+                lengths,
+                threshold_key,
+                needed,
+                rows,
+                seq_regions,
+                logits.stride(0),
+                topk=topk,
+                BLOCK_R=min(pow2_regions, 8192),
+            )
 
         _MAX_INIT_TILE = 32768
         max_block_rows = max(1, _MAX_INIT_TILE // BLOCK_TOPK)
@@ -1950,6 +2240,9 @@ def region_topk_ids(
         SUB_ROWS = min(BLOCK_ROWS, max(1, 4096 // BLOCK_R))
 
         grid = (triton.cdiv(rows, BLOCK_ROWS),)
+        # 910B: the A2 backend miscompiles the original store (dynamic mask
+        # comparison / 1-D value broadcast, issue #6) -> A2 branch of the same
+        # kernel clamps the scatter index; 950: original store unchanged.
         _select_ids_kernel[grid](
             logits,
             lengths,
@@ -1965,12 +2258,16 @@ def region_topk_ids(
             SUB_ROWS=SUB_ROWS,
             BLOCK_R=BLOCK_R,
             BLOCK_TOPK=BLOCK_TOPK,
+            A2=_is_910b(),
         )
     else:
         BLOCK_R = pow2_regions
         BLOCK_ROWS = 1
 
         grid = (triton.cdiv(rows, BLOCK_ROWS),)
+        # 910B: the A2 backend miscompiles the original two-phase search
+        # (vector-phi / scalar-select patterns, repro/r9d & r9l) -> A2 branch
+        # of the same kernel runs a single 32-bit search; 950: unchanged.
         _region_topk_ids_kernel[grid](
             logits,
             lengths,
@@ -1983,6 +2280,7 @@ def region_topk_ids(
             BLOCK_ROWS=BLOCK_ROWS,
             BLOCK_R=BLOCK_R,
             BLOCK_TOPK=BLOCK_TOPK,
+            A2=_is_910b(),
         )
     return out
 
@@ -2056,6 +2354,9 @@ def region_topk_pack(
         SUB_ROWS = 1
 
         grid = (triton.cdiv(rows, BLOCK_ROWS),)
+        # 910B: the A2 backend miscompiles the original 14+16 two-phase search
+        # (repro/r10) -> A2 branch of the same kernel runs a 32-round full-key
+        # search; 950: original search unchanged.
         _region_topk_pack_kernel[grid](
             logits,
             lengths,
@@ -2075,6 +2376,7 @@ def region_topk_pack(
             SUB_ROWS=SUB_ROWS,
             BLOCK_R=BLOCK_R,
             BLOCK_TOPK=BLOCK_TOPK,
+            A2=_is_910b(),
         )
     else:
         # --- Two-kernel tiled path (for large seq_regions) ------------------
@@ -2108,17 +2410,32 @@ def region_topk_pack(
             # its signed comparisons order mixed-sign scores correctly, which
             # the histogram kernel's unsigned byte ordering does not (indexer
             # weights are a bare linear projection, so negative scores occur).
-            _find_threshold_kernel_bin_search[(rows,)](
-                logits,
-                lengths,
-                threshold_key,
-                needed,
-                rows,
-                seq_regions,
-                logits.stride(0),
-                topk=topk,
-                BLOCK_R=pow2_regions,
-            )
+            # 910B: BLOCK_R=8192 load-once exceeds the A2 UB budget (repro/r4,
+            # issue 1) -> tiled threshold kernel instead.
+            if _is_910b():
+                _find_threshold_kernel[(rows,)](
+                    logits,
+                    lengths,
+                    threshold_key,
+                    needed,
+                    rows,
+                    seq_regions,
+                    logits.stride(0),
+                    topk=topk,
+                    BLOCK_R=4096,
+                )
+            else:
+                _find_threshold_kernel_bin_search[(rows,)](
+                    logits,
+                    lengths,
+                    threshold_key,
+                    needed,
+                    rows,
+                    seq_regions,
+                    logits.stride(0),
+                    topk=topk,
+                    BLOCK_R=pow2_regions,
+                )
 
         base_rows = max(1, triton.next_power_of_2(triton.cdiv(rows, 64)))
         BLOCK_ROWS = min(128, base_rows, max_block_rows)
@@ -2126,6 +2443,8 @@ def region_topk_pack(
         SUB_ROWS = min(BLOCK_ROWS, max(1, _MAX_2D // BLOCK_R))
 
         grid = (triton.cdiv(rows, BLOCK_ROWS),)
+        # 910B: A2 branch of the same kernel clamps the scatter index
+        # (store-mask miscompile, issue #6); 950: original store unchanged.
         _select_pack_kernel[grid](
             logits,
             lengths,
@@ -2147,6 +2466,7 @@ def region_topk_pack(
             SUB_ROWS=SUB_ROWS,
             BLOCK_R=BLOCK_R,
             BLOCK_TOPK=BLOCK_TOPK,
+            A2=_is_910b(),
         )
     return out
 
@@ -2396,6 +2716,7 @@ def _decode_pack_kernel(
     regions_per_page: tl.constexpr,
     BLOCK_ROWS: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    A2: tl.constexpr,
 ) -> None:
     """Pack selected logical regions into the int64 decode word.
 
@@ -2486,7 +2807,15 @@ def _decode_pack_kernel(
     dead_pos = count[:, None] + slots[None, :] - live_pos - 1
     positions = tl.where(live, live_pos, dead_pos)
     out_val = tl.where(live, packed, 0)
-    out_val = tl.where(positions == count[:, None], current_val[:, None], out_val)
+    if A2:
+        # 910B: int64 ``==`` lowers to i8 (not i1) here, breaking tl.where's
+        # cond (same-battle issue #7).  Arithmetic mask instead:
+        # out = out + (new - out) * hit, hit in {0, 1}.
+        _hit = (positions == count[:, None]).to(tl.int64)
+        out_val = out_val + (current_val[:, None] - out_val) * _hit
+    else:
+        # 950 (upstream): direct tl.where on the int64 comparison, verbatim.
+        out_val = tl.where(positions == count[:, None], current_val[:, None], out_val)
     tl.store(
         out_ptr + rows[:, None] * stride_out_row + positions,
         out_val,
@@ -2560,6 +2889,12 @@ def prefill_sparse_meta(
         max(2, triton.next_power_of_2(triton.cdiv(rows, 64))),
         max(2, _append_max_tile // block_k),
     )
+    if _is_910b() and block_rows > 4:
+        # 910B UB(~216KB):图片级 prefill(rows>=1024)会把 BLOCK_ROWS 推到 16,
+        # 对应编译形状 Triton 报 ub overflow(要求 2114048B,dsa_kernels.py
+        # _append_current_region_kernel)。钳到 4 与 decode/verify 已验证形状
+        # (4, k) 的行维一致,而 k 维只小不大,对已知可编译形状保持支配。
+        block_rows = 4
     _append_current_region_kernel[(triton.cdiv(rows, block_rows),)](
         history,
         q_positions,
@@ -2651,8 +2986,10 @@ def decode_sparse_meta(
         regions_per_page=regions_per_page,
         BLOCK_ROWS=block_rows,
         BLOCK_K=block_k,
+        A2=_is_910b(),
     )
     return packed, counts
+
 
 
 def decode_pack_from_ids(
@@ -3690,7 +4027,7 @@ class DSALayerCache:
         self.summary = torch.zeros(
             (batch * self.max_regions, 1, geometry.proxy_dim),
             device=device,
-            dtype=torch.float8_e4m3fn,
+            dtype=torch.bfloat16 if _is_910b() else torch.float8_e4m3fn,
         )
         self.pending_key = torch.zeros(
             (batch, geometry.region_size, 1, geometry.proxy_dim), device=device, dtype=torch.bfloat16
