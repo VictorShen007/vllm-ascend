@@ -22,9 +22,40 @@ from __future__ import annotations
 
 import torch
 
-from cann_ops_transformer.ops.attention.indexer_region_score import (
-    indexer_region_score,
+from vllm_ascend.device.hardware_profile import (
+    HardwareCapability,
+    get_current_hardware_profile,
 )
+
+# custom vendor first; the built-in prefix lacks this op (avoid double registration).
+try:
+    from cann_ops_transformer_custom.ops.attention.indexer_region_score import (
+        indexer_region_score,
+    )
+except ImportError:
+    from cann_ops_transformer.ops.attention.indexer_region_score import (
+        indexer_region_score,
+    )
+
+
+def _indexer_dtypes(index_q: torch.Tensor, mean_cache: torch.Tensor):
+    """Resolve the query / key_summary pair to a dtype the op accepts.
+
+    The aclnn op requires ``key_summary.dtype == query.dtype``; 950 goes fp8,
+    910B (no float -> fp8 lowering) keeps both sides bf16.
+    """
+    if get_current_hardware_profile().supports(
+        HardwareCapability.STEP5_FP8_QUERY
+    ):
+        index_q = index_q.to(torch.float8_e4m3fn)
+        key_summary = mean_cache
+        if mean_cache.dtype != torch.float8_e4m3fn:
+            key_summary = mean_cache.view(torch.float8_e4m3fn)
+        return index_q, key_summary
+    index_q = index_q.to(torch.bfloat16)
+    key_summary = mean_cache if mean_cache.dtype == torch.bfloat16 \
+        else mean_cache.to(torch.bfloat16)
+    return index_q, key_summary
 
 
 def indexer_score_topk(
@@ -72,10 +103,13 @@ def indexer_score_topk(
         columns must not be consumed as scores.
     """
     tokens, groups = index_q.shape[:2]
+    # The op requires key_summary.dtype == query.dtype. A2 cannot lower the
+    # CANN float -> fp8 copy and keeps both bf16; 950 quantizes both fp8.
+    index_q, key_summary = _indexer_dtypes(index_q, mean_cache)
     scores, ids = indexer_region_score(
-        index_q.to(torch.float8_e4m3fn),
+        index_q,
         weights,
-        paged_key_summary=mean_cache,
+        key_summary=key_summary,
         block_table=block_table,
         cu_seq_lens=cu_seq_lens,
         actual_kv_lengths=actual_kv_lengths,

@@ -51,13 +51,20 @@ from vllm.v1.attention.backend import (
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 from vllm.v1.kv_cache_interface import AttentionSpec, FullAttentionSpec, KVCacheSpec
 
+from vllm_ascend.device.hardware_profile import (
+    HardwareCapability,
+    get_current_hardware_profile,
+)
 from vllm_ascend.models.step5.dsa_kernels import (
-    _is_910b,
     decode_sparse_meta,
     indexer_logits_paged,
     prefill_sparse_meta,
     sparse_attention_decode,
     sparse_attention_prefill,
+)
+
+_STEP5_MEAN_IS_BF16 = not get_current_hardware_profile().supports(
+    HardwareCapability.STEP5_FP8_MEAN
 )
 from vllm_ascend.models.step5.summary_cache import (
     AscendStep5SparseSummaryCache,
@@ -828,7 +835,7 @@ class AscendStep5DSAImpl(AttentionImplBase[AscendStep5DSAMetadata]):
         allocation_success = self._begin_csa_allocation_check(summary_cache)
         mean_cache = (
             summary_cache.mean_cache
-            if _is_910b()
+            if _STEP5_MEAN_IS_BF16
             else summary_cache.mean_cache.view(torch.float8_e4m3fn)
         )
         common = dict(
@@ -1128,7 +1135,7 @@ class AscendStep5DSAImpl(AttentionImplBase[AscendStep5DSAMetadata]):
             weights[:n],
             (
                 summary_cache.mean_cache
-                if _is_910b()
+                if _STEP5_MEAN_IS_BF16
                 else summary_cache.mean_cache.view(torch.float8_e4m3fn)
             ),
             d.block_table,
@@ -1208,7 +1215,7 @@ class AscendStep5DSAImpl(AttentionImplBase[AscendStep5DSAMetadata]):
             weights[:total],
             (
                 summary_cache.mean_cache
-                if _is_910b()
+                if _STEP5_MEAN_IS_BF16
                 else summary_cache.mean_cache.view(torch.float8_e4m3fn)
             ),
             d.block_table[:n],
@@ -1295,7 +1302,7 @@ class AscendStep5DSAImpl(AttentionImplBase[AscendStep5DSAMetadata]):
             return logits
         mean_cache = (
             summary_cache.mean_cache
-            if _is_910b()
+            if _STEP5_MEAN_IS_BF16
             else summary_cache.mean_cache.view(torch.float8_e4m3fn)
         )
         # Token -> block-table row map for the packed batch, built once on the

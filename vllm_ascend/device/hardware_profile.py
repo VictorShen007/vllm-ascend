@@ -57,6 +57,9 @@ class HardwareCapability(Enum):
     SWIGLU_OAI_MX_QUANT = auto()
     TRITON_BATCH_MEMCPY = auto()
     UNRESTRICTED_MLAPO = auto()
+    STEP5_FP8_MEAN = auto()
+    STEP5_FP8_QUERY = auto()
+    STEP5_NATIVE_KERNELS = auto()
 
 
 class AttentionBackendFamily(Enum):
@@ -246,6 +249,9 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.SWIGLU_OAI_MX_QUANT,
                     HardwareCapability.TRITON_BATCH_MEMCPY,
                     HardwareCapability.UNRESTRICTED_MLAPO,
+                    HardwareCapability.STEP5_FP8_MEAN,
+                    HardwareCapability.STEP5_FP8_QUERY,
+                    HardwareCapability.STEP5_NATIVE_KERNELS,
                 }
             ),
         ),
