@@ -2344,7 +2344,11 @@ def topk_select_new(
     # (torch.sort is pathologically slow on Ascend).
     k = min(topk, cols)
     values, indices = torch.topk(scores, k=k, dim=1, sorted=True)
-    valid = values > SENTINEL_THRESHOLD
+    # 0-d tensor threshold instead of a python float: the latter hits a
+    # pathological broadcast path on 910B / triton-ascend (values > -1e29
+    # measured ~32ms, same class as extract_slice / torch.sort). A 0-d tensor
+    # scalar runs at ~0.05ms and is bit-identical.
+    valid = values > torch.tensor(SENTINEL_THRESHOLD, device=device)
 
     # Build sort key directly: valid ids as-is, invalid -> INT_MAX so they
     # sit at the tail; invalid entries are restored to -1 sentinels below.
