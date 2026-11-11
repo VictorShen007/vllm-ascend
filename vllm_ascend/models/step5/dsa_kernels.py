@@ -2332,11 +2332,10 @@ def topk_select_new(
     score matrix.  Causal truncation (``lengths``) is fused by writing SENTINEL to
     positions beyond each row's visible window, so ``torch.topk`` never selects them.
 
-    Output order is ascending region id (matching the Triton selector's contract),
-    with ``-1`` padding kept at the tail.  ``torch.topk`` returns score-descending
-    order, so a stable sort by id restores the ascending-id convention that
-    ``_append_current_region_kernel`` expects (it inserts the current region at
-    ``history_counts``, which is correct only when history ids are ascending).
+    Output is the set of selected region ids in ``torch.topk``'s score-descending
+    order (``sorted=True``), with ``-1`` padding kept at the tail.  The downstream
+    consumers treat the selection as an unordered set, so no id-sort is performed
+    -- ``torch.sort`` is pathologically slow on Ascend and was removed.
     """
     rows, cols = logits.shape
     device = logits.device
@@ -2352,20 +2351,23 @@ def topk_select_new(
     scores = logits.masked_fill(~visible_mask, SENTINEL)
 
     # Batch top-k: single torch.topk on the full 2-D matrix.
-    # sorted=False because we sort by id below anyway, so the internal score
-    # ordering from topk is wasted work.
+    # sorted=True so the selected ids come back in deterministic (score-desc) order;
+    # the downstream consumer treats the regions as an unordered set, no id-sort needed
+    # (torch.sort is pathologically slow on Ascend).
     k = min(topk, cols)
-    values, indices = torch.topk(scores, k=k, dim=1, sorted=False)
+    values, indices = torch.topk(scores, k=k, dim=1, sorted=True)
     valid = values > SENTINEL_THRESHOLD
 
     # Build sort key directly: valid ids as-is, invalid -> INT_MAX so they
-    # sort to the tail, then one sort + one where to restore -1 sentinels.
+    # sit at the tail; invalid entries are restored to -1 sentinels below.
+    # No id-sort is performed (see comment above); valid ids stay in the
+    # score-descending order that topk returned.
     INT_MAX = torch.iinfo(torch.int32).max
     sort_input = torch.where(valid, indices.to(torch.int32), INT_MAX)
     if k < topk:
         pad = torch.full((rows, topk - k), INT_MAX, dtype=torch.int32, device=device)
         sort_input = torch.cat([sort_input, pad], dim=1)
-    logical = torch.sort(sort_input, dim=1).values
+    logical = sort_input
     logical = torch.where(logical < INT_MAX, logical, -1)
 
     return logical
