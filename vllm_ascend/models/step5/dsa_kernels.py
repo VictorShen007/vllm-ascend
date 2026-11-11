@@ -816,23 +816,11 @@ def _indexer_logits_kernel(
             ).to(tl.bfloat16)
             weights = tl.load(weights_ptr + flat_rows).to(tl.float32)
             dots = tl.dot(q, k_transposed, out_dtype=tl.float32)
-            dots_by_head = dots.reshape((BLOCK_M // BLOCK_H, BLOCK_H, BLOCK_K))
-            weights_by_head = weights.reshape((BLOCK_M // BLOCK_H, BLOCK_H))
-            scores = tl.full((BLOCK_M // BLOCK_H, BLOCK_K), 0.0, tl.float32)
-            for head in tl.static_range(BLOCK_H):
-                head_dots = tl.extra.cann.extension.extract_slice(
-                    dots_by_head,
-                    offsets=(0, head, 0),
-                    sizes=(BLOCK_M // BLOCK_H, 1, BLOCK_K),
-                    strides=(1, 1, 1),
-                ).reshape((BLOCK_M // BLOCK_H, BLOCK_K))
-                head_weights = tl.extra.cann.extension.extract_slice(
-                    weights_by_head,
-                    offsets=(0, head),
-                    sizes=(BLOCK_M // BLOCK_H, 1),
-                    strides=(1, 1),
-                ).reshape((BLOCK_M // BLOCK_H,))
-                scores = tl.maximum(head_dots, 0.0, propagate_nan=tl.PropagateNan.ALL) * head_weights[:, None] + scores
+            scores = tl.sum(
+                tl.maximum(dots.reshape((BLOCK_M // BLOCK_H, BLOCK_H, BLOCK_K)), 0.0, propagate_nan=tl.PropagateNan.ALL)
+                * weights.reshape((BLOCK_M // BLOCK_H, BLOCK_H, 1)),
+                axis=1,
+            )
 
             key_ok = tl.load(key_valid_ptr + cache_rows) != 0
             out_rows = (
