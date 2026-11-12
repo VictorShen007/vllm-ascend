@@ -36,6 +36,8 @@ to feed Hopper WGMMA operands from shared memory and Triton chooses its own oper
 layouts. Producer and consumer are both in this file, so the layout is ours to pick.
 """
 
+import os
+
 import torch
 import triton
 import triton.language as tl
@@ -43,12 +45,19 @@ from vllm_ascend.device.hardware_profile import (
     HardwareCapability,
     get_current_hardware_profile,
 )
+from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num
 
 
 # Step-4 compresses every 8 consecutive tokens into one summary vector. The CuTe kernels
 # hard-specialize on this; we keep it a parameter but never exercise anything else.
 REGION_BLOCK_SIZE = 8
 PROXY_DIM = 256
+
+# Split the per-chunk segment scan across the vector cores. The original grid is
+# ``q_chunks`` (3 blocks on 910B at bs32 x 16384) and the kernel is 99% scalar,
+# so the scan runs at ~1/16 of the machine. VLLM_STEP5_SEG_PARALLEL=0 restores
+# the single-block-per-chunk path.
+_SEG_PARALLEL = os.environ.get("VLLM_STEP5_SEG_PARALLEL", "1") != "0"
 
 
 def shared_table_stride(block_table: torch.Tensor) -> int:
@@ -774,6 +783,124 @@ def _prepare_indexer_segments(
 
 
 @triton.jit
+def _prepare_indexer_segments_scan(
+    token_req_ptr,
+    tmp_ptr,
+    part_starts_ptr,
+    part_stored_ptr,
+    total_tokens,
+    stride_req,
+    GROUPS: tl.constexpr,
+    CHUNK_ROWS: tl.constexpr,
+    PARTS: tl.constexpr,
+    PART_ROWS: tl.constexpr,
+    PART_CAP: tl.constexpr,
+    BLOCK_SCAN: tl.constexpr,
+    A2: tl.constexpr,
+):
+    """Scan one (chunk, part) row range into a per-part segment slot array.
+
+    Same boundary predicate as :func:`_prepare_indexer_segments`, but each
+    chunk is split across ``PARTS`` programs so the grid reaches the vector
+    cores instead of 3 blocks.  A part's first row still compares against the
+    previous row (which lives in the preceding part), so only the chunk's
+    global row 0 forces a boundary.  ``starts_total`` excludes the trailing
+    ``rows == end`` sentinel; ``stored_total`` includes it and drives the
+    compaction offsets.
+    """
+    pid = tl.program_id(0)
+    chunk = pid // PARTS
+    part = pid % PARTS
+    part_base = part * PART_ROWS
+    base_row = chunk * CHUNK_ROWS
+    end = tl.minimum((chunk + 1) * CHUNK_ROWS, total_tokens * GROUPS)
+    local_end = tl.minimum(part_base + PART_ROWS, CHUNK_ROWS + 1)
+    lanes = tl.arange(0, BLOCK_SCAN)
+    starts_total = 0
+    stored_total = 0
+    # Constexpr loop bounds: the original scan is fully unrolled, and a
+    # runtime ``range(local_start, local_end, ...)`` measured ~1.5 ms vs
+    # ~0.9 ms for the 3-block kernel despite doing half the row work.
+    for block in tl.static_range(0, PART_ROWS, BLOCK_SCAN):
+        local_rows = part_base + block + lanes
+        rows = base_row + local_rows
+        in_part = local_rows < local_end
+        live = in_part & (local_rows < CHUNK_ROWS) & (rows < total_tokens * GROUPS)
+        if A2:
+            # 910B: masked gather loads miscompile to segfault (T=1 decode
+            # shapes), same triton-ascend bug class as the same-battle
+            # line's issue #5. Unmasked load with in-bounds indices +
+            # tl.where.
+            owner_idx = (rows % total_tokens).to(tl.int64)
+            owners_raw = tl.load(token_req_ptr + owner_idx * stride_req)
+            owners = tl.where(live, owners_raw, -1)
+            prev_idx = (tl.maximum(rows - 1, 0) % total_tokens).to(tl.int64)
+            previous_raw = tl.load(token_req_ptr + prev_idx * stride_req)
+            previous = tl.where(live & (local_rows > 0), previous_raw, -1)
+        else:
+            # 950 (upstream): masked gather loads, verbatim.
+            owners = tl.load(
+                token_req_ptr + (rows % total_tokens).to(tl.int64) * stride_req,
+                mask=live,
+                other=-1,
+            )
+            previous = tl.load(
+                token_req_ptr
+                + ((rows - 1) % total_tokens).to(tl.int64) * stride_req,
+                mask=live & (local_rows > 0),
+                other=-1,
+            )
+        starts = live & ((local_rows == 0) | (owners != previous))
+        boundaries = (starts | (rows == end)) & in_part
+        ranks = tl.cumsum(boundaries.to(tl.int32)) + stored_total
+        tl.store(
+            tmp_ptr + (chunk * PARTS + part) * PART_CAP + ranks - 1,
+            rows,
+            mask=boundaries,
+        )
+        starts_total += tl.sum(starts.to(tl.int32), 0)
+        stored_total += tl.sum(boundaries.to(tl.int32), 0)
+    tl.store(part_starts_ptr + chunk * PARTS + part, starts_total)
+    tl.store(part_stored_ptr + chunk * PARTS + part, stored_total)
+
+
+@triton.jit
+def _prepare_indexer_segments_compact(
+    segments_ptr,
+    tmp_ptr,
+    part_starts_ptr,
+    part_stored_ptr,
+    counts_ptr,
+    PARTS: tl.constexpr,
+    PART_CAP: tl.constexpr,
+    SEGMENT_STRIDE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Stitch per-part boundary runs into the contiguous consumer layout.
+
+    ``counts`` keeps the original meaning (number of *starts*, i.e. segments),
+    so the consumer still reads ``segments[base + 0 .. base + counts]`` with
+    the trailing ``rows == end`` sentinel at index ``counts``.
+    """
+    chunk = tl.program_id(0)
+    lanes = tl.arange(0, BLOCK)
+    base = 0
+    starts_total = 0
+    for part in tl.static_range(PARTS):
+        n_stored = tl.load(part_stored_ptr + chunk * PARTS + part)
+        n_starts = tl.load(part_starts_ptr + chunk * PARTS + part)
+        src = tmp_ptr + (chunk * PARTS + part) * PART_CAP
+        dst = segments_ptr + chunk * SEGMENT_STRIDE + base
+        for offset in range(0, n_stored, BLOCK):
+            mask = offset + lanes < n_stored
+            vals = tl.load(src + offset + lanes, mask=mask, other=0)
+            tl.store(dst + offset + lanes, vals, mask=mask)
+        base += n_stored
+        starts_total += n_starts
+    tl.store(counts_ptr + chunk, starts_total)
+
+
+@triton.jit
 def _indexer_logits_kernel(
     index_q_ptr, mean_cache_ptr, weights_ptr, out_ptr, key_valid_ptr, token_req_ptr,
     segments_ptr, counts_ptr, total_tokens, seq_k, padded_rows,
@@ -959,11 +1086,53 @@ def indexer_logits_paged(
     segment_stride = triton.next_power_of_2(chunk_rows + 1)
     segments = torch.empty((q_chunks, segment_stride), device=index_q.device, dtype=torch.int32)
     segment_counts = torch.empty((q_chunks,), device=index_q.device, dtype=torch.int32)
-    _prepare_indexer_segments[(q_chunks,)](
-        token_to_req, segments, segment_counts, total_tokens, token_to_req.stride(0),
-        GROUPS=groups, CHUNK_ROWS=chunk_rows, SEGMENT_STRIDE=segment_stride, BLOCK_SCAN=min(512, segment_stride),
-        A2=not get_current_hardware_profile().supports(HardwareCapability.STEP5_FP8_QUERY),
-    )
+    a2 = not get_current_hardware_profile().supports(HardwareCapability.STEP5_FP8_QUERY)
+    if a2 and _SEG_PARALLEL and chunk_rows > 0:
+        # Split each chunk across PARTS programs: the original grid was
+        # q_chunks (3) and the scan is 99% scalar. Do NOT spread over all 48
+        # vector cores: each Triton program carries ~10 us of fixed prologue,
+        # so on 910B grid=48 measured 554 us vs 260 us at grid=12. Target ~12
+        # concurrent blocks and ~3 scan iterations per part.
+        num_vectorcore = get_vectorcore_num()
+        target_blocks = 12
+        work_parts = triton.cdiv(chunk_rows + 1, 3 * 512)
+        parts = max(
+            1,
+            min(
+                num_vectorcore // max(1, q_chunks),
+                target_blocks // max(1, q_chunks),
+                work_parts,
+            ),
+        )
+        part_rows = triton.cdiv(chunk_rows + 1, parts)
+        part_cap = triton.next_power_of_2(part_rows + 1)
+        seg_tmp = torch.empty(
+            (q_chunks * parts * part_cap,), device=index_q.device, dtype=torch.int32
+        )
+        part_starts = torch.empty(
+            (q_chunks * parts,), device=index_q.device, dtype=torch.int32
+        )
+        part_stored = torch.empty(
+            (q_chunks * parts,), device=index_q.device, dtype=torch.int32
+        )
+        _prepare_indexer_segments_scan[(q_chunks * parts,)](
+            token_to_req, seg_tmp, part_starts, part_stored,
+            total_tokens, token_to_req.stride(0),
+            GROUPS=groups, CHUNK_ROWS=chunk_rows, PARTS=parts,
+            PART_ROWS=part_rows, PART_CAP=part_cap,
+            BLOCK_SCAN=min(512, part_cap), A2=True,
+        )
+        _prepare_indexer_segments_compact[(q_chunks,)](
+            segments, seg_tmp, part_starts, part_stored, segment_counts,
+            PARTS=parts, PART_CAP=part_cap, SEGMENT_STRIDE=segment_stride,
+            BLOCK=min(512, part_cap),
+        )
+    else:
+        _prepare_indexer_segments[(q_chunks,)](
+            token_to_req, segments, segment_counts, total_tokens, token_to_req.stride(0),
+            GROUPS=groups, CHUNK_ROWS=chunk_rows, SEGMENT_STRIDE=segment_stride, BLOCK_SCAN=min(512, segment_stride),
+            A2=a2,
+        )
     _indexer_logits_kernel[grid](
         index_q, prepared_cache, weights, out, key_valid, token_to_req,
         segments, segment_counts, total_tokens, seq_k, padded_rows,
@@ -2310,6 +2479,69 @@ import triton.language as tl
 PREFILL_REGION_VALID_SHIFT = tl.constexpr(24)
 DECODE_PHYS_SHIFT = tl.constexpr(32)
 
+# Fused causal mask threshold. Below this the generic torch chain is cheaper
+# (launch dominates); the prefill matrix (16384 x 2047 fp32) is ~16x above it.
+_MASK_FUSE_MIN_ELEMS = 1 << 20
+
+
+@triton.jit
+def _mask_logits_by_lengths_kernel(
+    logits_ptr,
+    lengths_ptr,
+    total_rows,
+    cols,
+    sentinel,
+    BLOCK_N: tl.constexpr,
+):
+    """In-place ``logits[row, col] = sentinel`` for ``col >= lengths[row]``.
+
+    ``lengths`` is downcast to int32: the eager selector compared an int64
+    ``arange`` against an int32 length (type promotion to int64), which made
+    the [16384, 2047] mask cost 1.9 ms on 910B. One pass over the fp32 matrix
+    replaces Less -> LogicalNot -> MaskedFill and avoids materialising the
+    [rows, cols] bool buffer twice.
+    """
+    pid = tl.program_id(0)
+    nprog = tl.num_programs(0)
+    offs = tl.arange(0, BLOCK_N)
+    for row in tl.range(pid, total_rows, nprog):
+        length = tl.load(lengths_ptr + row).to(tl.int32)
+        row_base = row.to(tl.int64) * cols
+        for col_start in range(0, cols, BLOCK_N):
+            col_idx = col_start + offs
+            in_range = col_idx < cols
+            vals = tl.load(logits_ptr + row_base + col_idx, mask=in_range, other=0.0)
+            vals = tl.where(col_idx < length, vals, sentinel)
+            tl.store(logits_ptr + row_base + col_idx, vals, mask=in_range)
+
+
+def _mask_logits_by_lengths_(logits, lengths, sentinel) -> None:
+    """Apply the causal mask in place (see the kernel docstring)."""
+    rows, cols = logits.shape
+    if rows == 0 or cols == 0:
+        return
+    if (
+        logits.device.type != "npu"
+        or not logits.is_contiguous()
+        or rows * cols < _MASK_FUSE_MIN_ELEMS
+    ):
+        col_idx = torch.arange(cols, device=logits.device).unsqueeze(0)
+        logits.masked_fill_(col_idx >= lengths.unsqueeze(1), sentinel)
+        return
+    lengths32 = lengths if lengths.dtype == torch.int32 else lengths.to(torch.int32)
+    if not lengths32.is_contiguous():
+        lengths32 = lengths32.contiguous()
+    block_n = min(4096, triton.next_power_of_2(cols))
+    grid = (max(1, min(get_vectorcore_num(), rows)),)
+    _mask_logits_by_lengths_kernel[grid](
+        logits,
+        lengths32,
+        rows,
+        cols,
+        sentinel,
+        BLOCK_N=block_n,
+    )
+
 
 def topk_select_new(
     logits: torch.Tensor, lengths: torch.Tensor, *, topk: int
@@ -2331,14 +2563,12 @@ def topk_select_new(
     device = logits.device
     topk = int(topk)
 
-    # Causal mask: col_idx < lengths[row] means visible.
-    col_idx = torch.arange(cols, device=device).unsqueeze(0)
-    visible_mask = col_idx < lengths.unsqueeze(1)
-
-    # SENTINEL for non-causal / invalid positions.
+    # Causal mask: col_idx < lengths[row] means visible.  Fused in place to
+    # avoid the int64 Less -> LogicalNot -> MaskedFill chain.
     SENTINEL = -1e30
     SENTINEL_THRESHOLD = -1e29
-    scores = logits.masked_fill(~visible_mask, SENTINEL)
+    scores = logits
+    _mask_logits_by_lengths_(scores, lengths, SENTINEL)
 
     # Batch top-k: single torch.topk on the full 2-D matrix.
     # sorted=True keeps the score-desc order deterministic; the ids are
