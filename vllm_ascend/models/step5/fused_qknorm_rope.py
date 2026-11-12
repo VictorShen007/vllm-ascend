@@ -123,8 +123,8 @@ def _split_qkv_norm_rope_192_kernel(
         normalized = (values * inverse_rms[:, None] * q_weight[None, :]).to(tl.bfloat16)
         normalized_f32 = normalized.to(tl.float32)
 
-        value0 = tl.gather(normalized_f32, idx0, axis=1)
-        value1 = tl.gather(normalized_f32, idx1, axis=1)
+        value0 = tl.extra.cann.extension.extract_slice(normalized_f32, [0, 0], [BLOCK_M, BLOCK_R], [1, 1])
+        value1 = tl.extra.cann.extension.extract_slice(normalized_f32, [0, ROTARY_PAIRS], [BLOCK_M, BLOCK_R], [1, 1])
         rotated0 = (value0 * cos_value - value1 * sin_value).to(tl.bfloat16)
         rotated1 = tl.fma(value0, sin_value, value1 * cos_value).to(tl.bfloat16)
 
@@ -147,8 +147,8 @@ def _split_qkv_norm_rope_192_kernel(
         normalized = (values * inverse_rms[:, None] * k_weight[None, :]).to(tl.bfloat16)
         normalized_f32 = normalized.to(tl.float32)
 
-        value0 = tl.gather(normalized_f32, idx0, axis=1)
-        value1 = tl.gather(normalized_f32, idx1, axis=1)
+        value0 = tl.extra.cann.extension.extract_slice(normalized_f32, [0, 0], [BLOCK_M, BLOCK_R], [1, 1])
+        value1 = tl.extra.cann.extension.extract_slice(normalized_f32, [0, ROTARY_PAIRS], [BLOCK_M, BLOCK_R], [1, 1])
         rotated0 = (value0 * cos_value - value1 * sin_value).to(tl.bfloat16)
         rotated1 = tl.fma(value0, sin_value, value1 * cos_value).to(tl.bfloat16)
 
