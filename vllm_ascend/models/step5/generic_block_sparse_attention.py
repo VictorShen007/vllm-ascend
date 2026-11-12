@@ -43,15 +43,44 @@ import torch
 import triton
 import triton.language as tl
 
-from cann_ops_transformer.ops.attention.generic_block_sparse_attention import (
-    generic_block_sparse_attention,
-    generic_block_sparse_attention_metadata,
+from vllm_ascend.device.hardware_profile import (
+    HardwareCapability,
+    get_current_hardware_profile,
 )
+
+# step5 自定义子集算子 → 认自定义前缀。内置 CANN9.2 GBSA 在这个环境 import 即炸:
+#   RuntimeError: "already a kernel registered from python overriding
+#   generic_block_sparse_attention_metadata ... PrivateUse1 ... cann_ops_transformer"
+#   (legacy .so / entry point 已注册,`@library.impl` 二次注册冲突)。故不可切内置,
+#   只能由 custom(不走 torch.library 二次 impl、clean 注册)承载 GBSA。
+# 2026-11-03 判别测试(A)已证伪:内置 import 崩溃早于 serve prefill,回滚本次改动。
+try:
+    from cann_ops_transformer_custom.ops.attention.generic_block_sparse_attention import (
+        generic_block_sparse_attention,
+        generic_block_sparse_attention_metadata,
+    )
+except ImportError:
+    from cann_ops_transformer.ops.attention.generic_block_sparse_attention import (
+        generic_block_sparse_attention,
+        generic_block_sparse_attention_metadata,
+    )
 
 _SPARSE_PATTERN_PER_GROUP_PER_TOKEN = 4
 _MASK_CAUSAL = 1
 _QUANT_NONE = 0
-_SOFTMAX_PRECISION_FP32 = 1
+# GBSA 的 softmaxPrecision 必须按 SoC 门控:
+#   910B(A2) bf16 query 的 tiling 硬性只接受 0
+#     (generic_block_sparse_attention_tiling.cpp:923
+#      "On chip 910 & 910_93, when query dtype is bfloat16,
+#       only softmaxPrecision=0 is supported, but got 1");
+#   950(A5, FP8 原生) 用 1(FP32 softmax 累加)。
+# 否则 A2 每步 prefill GBSA tiling 被拒,经绑定 GIL-不安全错误路径 →
+# pybind11 dec_ref() GILState_Check failure → SIGABRT(serve 反复崩的真身)。
+_SOFTMAX_PRECISION = (
+    1
+    if get_current_hardware_profile().supports(HardwareCapability.STEP5_NATIVE_KERNELS)
+    else 0
+)
 
 
 @triton.jit
@@ -212,7 +241,7 @@ def gbsa_sparse_attention_metadata(
         layout_sparse_pattern=_SPARSE_PATTERN_PER_GROUP_PER_TOKEN,
         mask_mode=_MASK_CAUSAL,
         quant_mode=_QUANT_NONE,
-        softmax_precision=_SOFTMAX_PRECISION_FP32,
+        softmax_precision=_SOFTMAX_PRECISION,
         is_consistent_topk=False,
     )
 
@@ -271,7 +300,7 @@ def gbsa_sparse_attention(
         layout_sparse_pattern=_SPARSE_PATTERN_PER_GROUP_PER_TOKEN,
         mask_mode=_MASK_CAUSAL,
         quant_mode=_QUANT_NONE,
-        softmax_precision=_SOFTMAX_PRECISION_FP32,
+        softmax_precision=_SOFTMAX_PRECISION,
         is_consistent_topk=False,
     )
     out, _lse = generic_block_sparse_attention(
