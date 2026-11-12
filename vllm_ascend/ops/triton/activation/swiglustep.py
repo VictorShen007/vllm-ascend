@@ -31,11 +31,12 @@ O(M * N / tile) programs on large shapes). Same pattern as swiglu_quant.py /
 rope.py.
 """
 
+import os
+
 import torch
 from vllm.triton_utils import tl, triton
 
 from vllm_ascend.ops.triton.triton_utils import (
-    extract_slice,
     get_vectorcore_num,
     init_device_properties_triton,
 )
@@ -54,6 +55,7 @@ def _swiglustep_kernel(
     HAS_GROUP_LIST: tl.constexpr,
     NUM_EXPERTS: tl.constexpr,  # group_list length
     BLOCK_E: tl.constexpr,  # next_power_of_2(NUM_EXPERTS)
+    BLOCK_M: tl.constexpr,  # rows per loop iteration
 ):
     # Same valid-row semantics as npu_dequant_swiglu_quant's group_index:
     # only the first sum(group_list) rows hold real tokens; the tail is GMM
@@ -78,14 +80,20 @@ def _swiglustep_kernel(
         return
     row_end = tl.minimum((pid + 1) * block_size, valid_rows)
 
-    col_offsets = tl.arange(0, TOTAL_COLS)
-    out_offsets = tl.arange(0, HALF_COLS)
+    cols = tl.arange(0, HALF_COLS)
+    rows_off = tl.arange(0, BLOCK_M)
 
-    for row_idx in range(row_begin, row_end):
-        # load one full row [2N], split gate/up via extract_slice, compute in fp32
-        x_row = tl.load(x_ptr + row_idx * TOTAL_COLS + col_offsets)
-        gate = extract_slice(x_row, offsets=(0,), sizes=(HALF_COLS,), strides=(1,)).to(tl.float32)
-        up = extract_slice(x_row, offsets=(HALF_COLS,), sizes=(HALF_COLS,), strides=(1,)).to(tl.float32)
+    # Process BLOCK_M rows per iteration. The per-row version was scalar-loop
+    # bound (aiv_scalar 10-26% of kernel time) and left the vector pipe
+    # under-utilised; batching rows amortises loop/address overhead and gives
+    # the vectoriser more independent work. gate/up are loaded separately
+    # instead of loading the full [2N] row and slicing it.
+    for r0 in tl.range(row_begin, row_end, BLOCK_M):
+        rows = r0 + rows_off
+        mask_r = rows < row_end
+        g_off = rows[:, None] * TOTAL_COLS + cols[None, :]
+        gate = tl.load(x_ptr + g_off, mask=mask_r[:, None], other=0.0).to(tl.float32)
+        up = tl.load(x_ptr + g_off + HALF_COLS, mask=mask_r[:, None], other=0.0).to(tl.float32)
 
         # silu(gate) then clamp upper bound only
         s = gate * tl.sigmoid(gate)
@@ -96,9 +104,24 @@ def _swiglustep_kernel(
         out = s * up
 
         tl.store(
-            out_ptr + row_idx * HALF_COLS + out_offsets,
+            out_ptr + rows[:, None] * HALF_COLS + cols[None, :],
             out.to(x_ptr.dtype.element_ty),
+            mask=mask_r[:, None],
         )
+
+
+def _pick_block_m(half_cols: int, elem_size: int) -> int:
+    """Largest power-of-two row block that fits the UB budget.
+
+    Per row the kernel materialises fp32 gate+up tiles plus a bf16 load and a
+    bf16 store tile: N*(4+4+2+2) bytes, with compiler temporaries on top.
+    Empirically ~88 KiB of this estimate compiles on 910B2C's 192 KiB UB
+    (bm4 @N=1536, bm2 @N=3456, bm16 @N=384); N=2048 bm4 fails to compile
+    (BiShengIR asks for 256 KiB), hence the conservative bound.
+    """
+    per_row = half_cols * (4 * 2 + elem_size * 2)
+    block = max(1, (88 * 1024) // max(per_row, 1))
+    return min(1 << (block.bit_length() - 1), 16)
 
 
 def swiglustep_forward_triton(
@@ -155,6 +178,10 @@ def swiglustep_forward_triton(
     init_device_properties_triton()
     num_vectorcore = get_vectorcore_num()
 
+    # Rollback / A-B switch: 0 reverts to one row per iteration.
+    block_m_env = int(os.environ.get("VLLM_STEP5_SWIGLU_BLOCK_M", "-1"))
+    block_m = _pick_block_m(half_cols, x.element_size()) if block_m_env < 0 else max(1, block_m_env)
+
     _swiglustep_kernel[(num_vectorcore,)](
         x_2d,
         out_2d,
@@ -167,6 +194,7 @@ def swiglustep_forward_triton(
         HAS_GROUP_LIST=has_group_list,
         NUM_EXPERTS=num_experts,
         BLOCK_E=triton.next_power_of_2(num_experts),
+        BLOCK_M=block_m,
         multibuffer=True,
     )
 
