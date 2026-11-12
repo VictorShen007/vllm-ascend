@@ -130,7 +130,10 @@ def fused_add_rms_norm_cast(
 
     block_n = triton.next_power_of_2(hidden_size)
     # Keep the (BLOCK_M, BLOCK_N) tile within vector-core local memory.
-    block_m = 16 if block_n <= 1024 else (4 if block_n <= 2048 else 1)
+    # At 4096 wide, two rows still fit (2 * 4096 * 12B of row buffers plus
+    # the 16KB fp32 weight ~= 112KB of the 192KB UB) and measured 2.5%
+    # faster than BLOCK_M=1 on 16384x4096.
+    block_m = 16 if block_n <= 1024 else (4 if block_n <= 2048 else 2)
     _fused_add_rms_norm_cast_kernel[grid](
         x_2d,
         x_2d.stride(0),

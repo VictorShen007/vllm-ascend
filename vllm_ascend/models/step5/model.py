@@ -1209,7 +1209,13 @@ class AscendStep5DecoderLayer(Step5DecoderLayer):
             # and the all-gather restoring the full sequence runs before the
             # next attention. No per-layer all-gather here.
             return ffn_output
-        return self._cast_for_residual(ffn_output)
+        # Keep the FFN output in its compute dtype: the deferred layer-
+        # boundary kernel (fused_add_rms_norm_cast) casts x to fp32 itself
+        # while adding the residual, so an eager _cast_for_residual here
+        # only costs a separate 16384x4096 cast op and doubles the fused
+        # kernel's x read. Callers that need the residual dtype (the
+        # per-layer forward path) apply _cast_for_residual themselves.
+        return ffn_output
 
     def forward_attention(
         self,
