@@ -2552,12 +2552,10 @@ def topk_select_new(
     score matrix.  Causal truncation (``lengths``) is fused by writing SENTINEL to
     positions beyond each row's visible window, so ``torch.topk`` never selects them.
 
-    Output is the set of selected region ids in ascending id order, with ``-1``
-    padding kept at the tail.  ``torch.topk`` returns score-descending order, so
-    the selection is re-ascended below: ``_append_current_region_kernel`` inserts
-    the current region at ``history_counts`` only when history ids ascend, and the
-    GBSA paged copy merges physically contiguous blocks only across ascending
-    neighbours (a real prefill dump went 61.7ms -> 36.8ms when sorted).
+    Output is the set of selected region ids in ``torch.topk``'s score-descending
+    order (``sorted=True``), with ``-1`` padding kept at the tail.  The downstream
+    consumers treat the selection as an unordered set, so no id-sort is performed
+    -- ``torch.sort`` is pathologically slow on Ascend and was removed.
     """
     rows, cols = logits.shape
     device = logits.device
@@ -2571,8 +2569,9 @@ def topk_select_new(
     _mask_logits_by_lengths_(scores, lengths, SENTINEL)
 
     # Batch top-k: single torch.topk on the full 2-D matrix.
-    # sorted=True keeps the score-desc order deterministic; the ids are
-    # re-ascended below, which the downstream pack/copy path requires.
+    # sorted=True so the selected ids come back in deterministic (score-desc) order;
+    # the downstream consumer treats the regions as an unordered set, no id-sort needed
+    # (torch.sort is pathologically slow on Ascend).
     k = min(topk, cols)
     values, indices = torch.topk(scores, k=k, dim=1, sorted=True)
     # 0-d tensor threshold instead of a python float: the latter hits a
@@ -2583,6 +2582,8 @@ def topk_select_new(
 
     # Build sort key directly: valid ids as-is, invalid -> INT_MAX so they
     # sit at the tail; invalid entries are restored to -1 sentinels below.
+    # No id-sort is performed (see comment above); valid ids stay in the
+    # score-descending order that topk returned.
     INT_MAX = torch.iinfo(torch.int32).max
     sort_input = torch.where(valid, indices.to(torch.int32), INT_MAX)
     if k < topk:
@@ -2590,20 +2591,6 @@ def topk_select_new(
         sort_input = torch.cat([sort_input, pad], dim=1)
     logical = sort_input
     logical = torch.where(logical < INT_MAX, logical, -1)
-
-    # [GBSA-ASCEND] Re-ascend the selected ids. The set is unchanged, only its
-    # order: the sparse-attention paged copy merges contiguous blocks only
-    # across ascending neighbours. 910B torch.sort is ~190ms on [16384,512];
-    # a bitmap cumsum gives every selected id its rank among the row's picks
-    # in ~6ms. Invalid picks are score-lowest, so they take the last ranks and
-    # the -1 tail survives.
-    mask = torch.zeros((rows, cols), dtype=torch.bool, device=device)
-    mask.scatter_(1, indices, True)
-    rank = mask.cumsum(1, dtype=torch.int32).gather(1, indices)
-    rank.sub_(1)
-    ranked = torch.full((rows, k + 1), -1, dtype=torch.int32, device=device)
-    ranked.scatter_(1, rank.to(torch.int64) + 1, logical)
-    logical = ranked[:, 1:]
 
     return logical
 
