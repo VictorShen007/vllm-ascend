@@ -1,4 +1,5 @@
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 from unittest.mock import MagicMock, patch
 
@@ -428,3 +429,140 @@ class TestRowParallelLinearMmrsFusion(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestMMARRowParallelOp(unittest.TestCase):
+    """Tests for the mm + all-reduce fusion op (MMARRowParallelOp)."""
+
+    def setUp(self):
+        from vllm_ascend.ops.linear_op import MMARRowParallelOp
+
+        self.MMAR = MMARRowParallelOp
+        grid_group = MagicMock()
+        grid_group.world_size = 4
+        grid_group.rank_in_group = 0
+        grid_group.all_reduce = MagicMock(side_effect=lambda x: x)
+        self.mock_group = grid_group
+        self.patches = [
+            patch("vllm_ascend.ops.linear_op.get_tp_group", return_value=grid_group),
+            patch(
+                "vllm_ascend.ops.linear_op.torch_npu.get_npu_format",
+                return_value=SimpleNamespace(name="ND"),
+            ),
+            patch("vllm_ascend.ops.linear_op.mlp_tp_enable", return_value=False),
+            patch("vllm_ascend.ops.linear_op.oproj_tp_enable", return_value=False),
+            patch("vllm_ascend.ops.linear_op.enable_dsa_cp", return_value=False),
+            patch("vllm_ascend.ops.linear_op.is_moe_layer", return_value=False),
+        ]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+
+    def _make_op(self, bias=None, quant_method=None, weight_dtype=torch.bfloat16):
+        op = self.MMAR.__new__(self.MMAR)
+        op._hcom = "group_name_0"
+        op._weight_t = None
+        op._weight_ptr = None
+        op._unavailable = False
+        op.bias = bias
+        op.skip_bias_add = False
+        op.return_bias = True
+        op.reduce_results = True
+        op.input_is_parallel = True
+        op.quant_method = quant_method if quant_method is not None else AscendUnquantizedLinearMethod()
+        layer = MagicMock()
+        layer.weight = torch.nn.Parameter(torch.zeros(8, 16, dtype=weight_dtype))
+        layer.prefix = "language_model.model.layers.0.self_attn.o_proj"
+        op.layer = layer
+        return op
+
+    def test_dispatch_gated_by_env(self):
+        from vllm_ascend import envs
+        from vllm_ascend.ops.linear_op import _get_row_parallel_op
+
+        layer = MagicMock()
+        with patch.object(envs, "VLLM_ASCEND_MM_ALL_REDUCE_FUSION", False):
+            self.assertIsNone(_get_row_parallel_op("layers.0.self_attn.o_proj", layer))
+        with patch.object(envs, "VLLM_ASCEND_MM_ALL_REDUCE_FUSION", True):
+            self.assertIsInstance(
+                _get_row_parallel_op("layers.0.self_attn.o_proj", layer), self.MMAR
+            )
+
+    def test_dispatch_skips_full_attention_layers(self):
+        from vllm_ascend import envs
+        from vllm_ascend.ops.linear_op import _get_row_parallel_op
+
+        layer = MagicMock()
+        config = SimpleNamespace(
+            model_config=SimpleNamespace(
+                hf_text_config=SimpleNamespace(
+                    layer_types=[
+                        "sliding_attention",
+                        "sliding_attention",
+                        "sliding_attention",
+                        "full_attention",
+                    ],
+                )
+            )
+        )
+        with patch.object(envs, "VLLM_ASCEND_MM_ALL_REDUCE_FUSION", True), patch(
+            "vllm.config.get_current_vllm_config", return_value=config
+        ):
+            self.assertIsInstance(
+                _get_row_parallel_op(
+                    "language_model.model.layers.2.self_attn.o_proj", layer
+                ),
+                self.MMAR,
+            )
+            self.assertIsNone(
+                _get_row_parallel_op(
+                    "language_model.model.layers.3.self_attn.o_proj", layer
+                )
+            )
+            # Past the dense stack the layer type defaults to full attention.
+            self.assertIsNone(
+                _get_row_parallel_op(
+                    "language_model.model.layers.7.self_attn.o_proj", layer
+                )
+            )
+
+    def test_can_fuse_requires_bias_free_unquantized_2d(self):
+        op = self._make_op()
+        inp = torch.zeros(4, 16, dtype=torch.bfloat16)
+        with patch.object(self.MMAR, "_prepare", return_value=True):
+            self.assertTrue(op._can_fuse(inp))
+            # 3-D input falls back
+            self.assertFalse(op._can_fuse(inp.unsqueeze(0)))
+            # fp32 input falls back
+            self.assertFalse(op._can_fuse(inp.float()))
+        op.bias = torch.zeros(8, dtype=torch.bfloat16)
+        with patch.object(self.MMAR, "_prepare", return_value=True):
+            self.assertFalse(op._can_fuse(inp))
+        op = self._make_op(quant_method=MagicMock(spec=[]))
+        with patch.object(self.MMAR, "_prepare", return_value=True):
+            self.assertFalse(op._can_fuse(inp))
+
+    def test_apply_uses_fused_op(self):
+        op = self._make_op()
+        inp = torch.zeros(4, 16, dtype=torch.bfloat16)
+        expected = torch.zeros(4, 8, dtype=torch.bfloat16)
+        with patch.object(self.MMAR, "_prepare", return_value=True), patch(
+            "vllm_ascend.ops.linear_op.torch_npu.npu_mm_all_reduce_base", return_value=expected
+        ) as mock_fused:
+            out, out_bias = op.apply_impl(inp)
+        self.assertIs(out, expected)
+        self.assertIsNone(out_bias)
+        self.assertEqual(mock_fused.call_count, 1)
+        self.assertEqual(mock_fused.call_args.kwargs["reduce_op"], "sum")
+
+    def test_apply_falls_back_when_not_eligible(self):
+        op = self._make_op(bias=torch.zeros(8, dtype=torch.bfloat16))
+        inp = torch.zeros(4, 16, dtype=torch.bfloat16)
+        with patch.object(self.MMAR, "_prepare", return_value=True):
+            with patch.object(op.quant_method, "apply", return_value=torch.zeros(4, 8, dtype=torch.bfloat16)) as mock_apply:
+                out, _ = op.apply_impl(inp)
+        self.assertEqual(mock_apply.call_count, 1)
+        self.mock_group.all_reduce.assert_called_once()

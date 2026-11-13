@@ -78,6 +78,13 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Ascend 950, MXFP8 requantize on Ascend 950). Valid values: "0" or "1".
     # Not sensitive.
     "VLLM_ASCEND_ENABLE_STEP4_FP8": lambda: bool(int(os.getenv("VLLM_ASCEND_ENABLE_STEP4_FP8", "0"))),
+    # Fuse the row-parallel GEMM and its TP all-reduce into one
+    # npu_mm_all_reduce_base call for unquantized bf16/fp16 linears. The fused
+    # kernel overlaps the reduce with the cube work, so the two steps no longer
+    # serialize. Numerically identical to GEMM + HCCL all-reduce (bit-exact on
+    # 910B2C for the Step5 prefill shapes). Valid values: "0" (off, default) or
+    # "1" (on). Not sensitive.
+    "VLLM_ASCEND_MM_ALL_REDUCE_FUSION": lambda: bool(int(os.getenv("VLLM_ASCEND_MM_ALL_REDUCE_FUSION", "0"))),
 }
 
 # end-env-vars-definition
