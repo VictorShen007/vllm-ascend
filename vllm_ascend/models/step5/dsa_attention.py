@@ -873,9 +873,14 @@ class AscendStep5DSAImpl(AttentionImplBase[AscendStep5DSAMetadata]):
         # max-capacity buffer so the graph-captured decode path never grows it
         # past the bound capacity (the prefill path allocates fresh at live
         # width, matching the reference _score_regions).
+        # With MTP, each request contributes (1 + num_speculative_tokens)
+        # query rows during decode/verify, so the bound capacity must scale by
+        # the same factor; sizing by max_num_seqs alone overflows as soon as
+        # num_reqs > max_num_seqs / (1 + num_speculative_tokens).
+        decode_rows = self.max_num_seqs * (1 + self.num_speculative_tokens)
         self._get_dsa_tensor_buffer_at_least(
             "sparse_decode_logits",
-            (self.num_kv_groups * self.max_num_seqs, self._max_regions),
+            (self.num_kv_groups * decode_rows, self._max_regions),
             device=device,
             dtype=torch.float32,
         )
