@@ -588,12 +588,21 @@ def _csa_prefill_clear_scratch_kernel(
     scratch_row_map,
     scratch_reset_map,
     unique_regions,
+    incomplete_counts,
     scratch_rows,
     total_items,
     REGION_BLOCK_SIZE: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    NUM_CORES: tl.constexpr,
+    BLOCK_CORES: tl.constexpr,
 ) -> None:
     pid = tl.program_id(0)
+    if pid == 0:
+        # Reset the per-core incomplete-group counts consumed by the second
+        # pass (see _csa_prefill_update_ordered_kernel). Must run before the
+        # complete pass writes them.
+        cores = tl.arange(0, BLOCK_CORES)
+        tl.store(incomplete_counts + cores, 0, mask=cores < NUM_CORES)
     offsets = pid * BLOCK_N + tl.arange(0, BLOCK_N)
     tl.store(scratch_row_map + offsets, -1, mask=offsets < total_items)
     row_mask = offsets < scratch_rows
@@ -655,6 +664,9 @@ def _csa_prefill_update_ordered_kernel(
     live_rows,
     total_regions,
     num_tasks,
+    incomplete_counts,
+    incomplete_list,
+    incomplete_stride,
     NUM_CORES: tl.constexpr,
     MEAN_STRIDE_PAGE: tl.constexpr,
     NUMERATOR_STRIDE_SLOT: tl.constexpr,
@@ -674,6 +686,12 @@ def _csa_prefill_update_ordered_kernel(
     Each core iterates over multiple region groups via a strided loop,
     eliminating the overhead of launching num_unique programs (which can
     far exceed the physical vector core count).
+
+    The complete pass records each group it skips (an incomplete region) in
+    its own core's segment of ``incomplete_list``; the incomplete pass walks
+    only that list.  The recording is a plain store -- an atomic append would
+    put the complete pass back on the Triton-Ascend auto-blockify blacklist
+    and scalarize it, which costs far more than the rescan it avoids.
     """
     pid = tl.program_id(0)
     dims = tl.arange(0, BLOCK_D)
@@ -681,7 +699,22 @@ def _csa_prefill_update_ordered_kernel(
     toks = tl.arange(0, BLOCK_T)
     tok_mask = toks < REGION_BLOCK_SIZE
 
-    for group_slot in range(pid, num_tasks, NUM_CORES):
+    if PROCESS_COMPLETE:
+        # Same strided partition as the original loop: the number of groups
+        # this core scans.
+        count = tl.cdiv(tl.maximum(num_tasks - pid, 0), NUM_CORES)
+    else:
+        # Only the groups handed over by the complete pass; with no region
+        # straddling the chunk this is a zero-trip loop.
+        count = tl.load(incomplete_counts + pid).to(tl.int32)
+    recorded = tl.zeros((), dtype=tl.int32)
+    for j in tl.range(0, count):
+        if PROCESS_COMPLETE:
+            group_slot = pid + j * NUM_CORES
+        else:
+            group_slot = tl.load(
+                incomplete_list + pid * incomplete_stride + j
+            ).to(tl.int32)
         region = tl.load(scratch_region_ids + group_slot).to(tl.int64)
         if region >= 0:
             rows = tl.load(
@@ -811,6 +844,16 @@ def _csa_prefill_update_ordered_kernel(
                                 mask=dim_mask,
                             )
                             tl.store(max_logits + safe_slot * MAX_STRIDE_SLOT, shared_max)
+                else:
+                    if PROCESS_COMPLETE:
+                        # Hand this incomplete region to the second pass.
+                        tl.store(
+                            incomplete_list + pid * incomplete_stride + recorded,
+                            group_slot,
+                        )
+                        recorded += 1
+    if PROCESS_COMPLETE:
+        tl.store(incomplete_counts + pid, recorded)
 
 
 def csa_compact_prefill_update_default(
@@ -857,6 +900,18 @@ def csa_compact_prefill_update_default(
     )
     num_unique = int(unique_regions.numel())
 
+    # Per-core hand-off list for the incomplete pass: the complete pass
+    # records the groups it skips, so the second pass never rescans regions
+    # that are not straddling the chunk.  Each core owns a fixed segment.
+    num_cores = _get_num_vector_cores()
+    incomplete_stride = triton.cdiv(num_unique, num_cores)
+    incomplete_counts = torch.empty(
+        (num_cores,), device=flat_slot.device, dtype=torch.int32
+    )
+    incomplete_list = torch.empty(
+        (incomplete_stride * num_cores,), device=flat_slot.device, dtype=torch.int32
+    )
+
     # Step 2: clear scratch buffers + write unique region ids (fused in kernel)
     total_items = num_unique * int(region_block_size)
     clear_block = 256
@@ -867,10 +922,13 @@ def csa_compact_prefill_update_default(
         scratch_row_map,
         scratch_reset_map,
         unique_regions,
+        incomplete_counts,
         num_unique,
         total_items,
         REGION_BLOCK_SIZE=int(region_block_size),
         BLOCK_N=clear_block,
+        NUM_CORES=num_cores,
+        BLOCK_CORES=triton.next_power_of_2(num_cores),
     )
 
     # Step 3: direct-index fill — no CAS, no probing (O(n))
@@ -888,7 +946,6 @@ def csa_compact_prefill_update_default(
     )
 
     # Step 4: ordered fold — two-pass (complete then incomplete), grid = num_cores
-    num_cores = _get_num_vector_cores()
     for process_complete in (True, False):
         _csa_prefill_update_ordered_kernel[(num_cores,)](
             mean_cache,
@@ -906,7 +963,10 @@ def csa_compact_prefill_update_default(
             index_z,
             live_rows,
             int(num_pages) * int(summaries_per_page),
-            num_tasks=num_unique,
+            num_unique,
+            incomplete_counts,
+            incomplete_list,
+            incomplete_stride,
             NUM_CORES=num_cores,
             MEAN_STRIDE_PAGE=int(mean_cache.stride(0)),
             NUMERATOR_STRIDE_SLOT=int(active_numerator.stride(0)),
