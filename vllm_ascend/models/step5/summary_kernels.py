@@ -757,7 +757,12 @@ def _csa_prefill_update_ordered_kernel(
                         0.0,
                     )
 
-                    if complete:
+                    # `complete` equals PROCESS_COMPLETE here (outer branch
+                    # matched `complete == PROCESS_COMPLETE`); making this a
+                    # constexpr branch drops the dead CAS allocation loop from
+                    # the complete pass, keeping it off the auto-blockify
+                    # blacklist so it stays vectorized.
+                    if PROCESS_COMPLETE:
                         _csa_store_mean_dispatch(
                             mean_cache
                             + (region // SUMMARIES_PER_PAGE) * MEAN_STRIDE_PAGE
