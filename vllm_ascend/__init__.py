@@ -26,7 +26,20 @@ _triton_available = importlib.util.find_spec("triton") is not None
 # so the import succeeds there. Newer triton-ascend ships the real package
 # and its binder imports ``triton.experimental.gluon.nvidia`` at kernel-launch
 # time, so the stubs must only be installed when the real package is absent.
-if _triton_available and importlib.util.find_spec("triton.experimental.gluon") is None:
+#
+# find_spec("triton.experimental.gluon") raises ModuleNotFoundError when the
+# parent package is absent (triton 3.2.0 / triton-ascend 3.2.2), so probe with
+# a try-import: only install stubs when the real package cannot be imported.
+_triton_gluon_available = False
+if _triton_available:
+    try:
+        import triton.experimental.gluon  # noqa: F401
+    except (ImportError, ModuleNotFoundError):
+        pass
+    else:
+        _triton_gluon_available = True
+
+if _triton_available and not _triton_gluon_available:
     if "triton.experimental" not in sys.modules:
         _experimental = ModuleType("triton.experimental")
         _experimental.__path__ = []
