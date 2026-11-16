@@ -1,0 +1,42 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+
+# Auto-generated build metadata
+vllm_ascend/_build_info.py
+vllm_ascend/_version.py
+
+# C++ / custom operator build artifacts
+csrc/build/
+
+# Vendored third-party deps pulled in at build time (not repo code).
+# catlass is deliberately tracked source — left untracked-exempt.
+csrc/third_party/abseil-cpp/
+csrc/third_party/ascend_protobuf/
+csrc/third_party/json/
+csrc/third_party/makeself/
+csrc/third_party/pkg/
+
+# Packaging output
+csrc/build_out/
+
+# Built custom-operator libraries (vendors/*/lib, op_api, op_tiling, aicpu)
+# Source under vllm_ascend/_cann_ops_custom (only .gitkeep is tracked) is kept.
+vllm_ascend/_cann_ops_custom/**/*.so
+
+# Whole COMPILED vendor package tree (copy of csrc build output).
+# NOT the source of truth: GBSA/step5_910B_transformer live in the CANN
+# install package; csrc/ is the tracked source that rebuilds this tree. Keep
+# out of git to avoid the CF-01 stale-build (0-symbol) drift that preempts the
+# installed package. Rebuild via csrc when it must be regenerated.
+vllm_ascend/_cann_ops_custom/vendors/
+
+# Compiled extension binaries
+*.so.1
+*.so
+kernel_meta/
+scripts/benchmark/benchmark_result/
+scripts/benchmark/logs/
+scripts/benchmark/result/
+scripts/benchmark/__pycache__/

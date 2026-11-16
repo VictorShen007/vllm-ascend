@@ -36,6 +36,7 @@ to feed Hopper WGMMA operands from shared memory and Triton chooses its own oper
 layouts. Producer and consumer are both in this file, so the layout is ours to pick.
 """
 
+import logging
 import os
 
 import torch
@@ -816,6 +817,152 @@ def _prepare_indexer_segments(
     tl.store(counts_ptr + chunk, count)
 
 
+def _is_910b() -> bool:
+    """ws-line 910B predicate (fp8 query unsupported), semantics同 exp_dev _is_910b."""
+    return not get_current_hardware_profile().supports(HardwareCapability.STEP5_FP8_QUERY)
+
+
+_IDX_V2 = os.environ.get("VLLM_STEP5_IDX_V2") == "1"
+
+
+
+@triton.jit
+def _indexer_logits_kernel_v2(
+    index_q_ptr, mean_cache_ptr, weights_ptr, out_ptr, key_valid_ptr, token_req_ptr,
+    segments_ptr, counts_ptr, total_tokens, seq_k, padded_rows,
+    stride_req, stride_out_row, stride_out_col,
+    OUT_GROUP_GAP: tl.constexpr, SEGMENT_STRIDE: tl.constexpr,
+    BLOCK_M: tl.constexpr, BLOCK_H: tl.constexpr,
+    BLOCK_K: tl.constexpr, BLOCK_D: tl.constexpr,
+):
+    """IDX-V2 (VLLM_STEP5_IDX_V2): weighted-ReLU head reduction vectorized.
+
+    Identical to :func:`_indexer_logits_kernel` except the per-head
+    ``extract_slice`` static loop (BLOCK_H x {2 slices + scalar FMA}; H=16 on
+    step5 -> 88% aiv-scalar-pipe occupancy, trace 20261103-0246) is replaced
+    by one broadcast multiply + ``tl.sum`` over the head axis. fp32 head
+    accumulation order changes (sequential -> tree); downstream consumers are
+    top-k selectors, validated by the standalone reference tests plus
+    real-machine acceptance-rate band checks.
+
+    22_dev_step5（2026-11-12）exp_dev 已跑通版本移植。
+    """
+    rows = tl.arange(0, BLOCK_M)
+    dims = tl.arange(0, BLOCK_D)
+    key_lanes = tl.arange(0, BLOCK_K)
+    score_lanes = tl.arange(0, BLOCK_M // BLOCK_H)
+    num_k_blocks = tl.cdiv(seq_k, BLOCK_K)
+    chunk = tl.program_id(0) // num_k_blocks
+    keys = (tl.program_id(0) % num_k_blocks) * BLOCK_K + key_lanes
+    count = tl.load(counts_ptr + chunk)
+    segment_base = chunk * SEGMENT_STRIDE
+
+    for segment in range(0, count):
+        q_start = tl.load(segments_ptr + segment_base + segment)
+        q_end = tl.load(segments_ptr + segment_base + segment + 1)
+        req = tl.load(token_req_ptr + (q_start % total_tokens).to(tl.int64) * stride_req)
+        cache_rows = req.to(tl.int64) * padded_rows + keys
+        k_tile = tl.load(
+            mean_cache_ptr + cache_rows[:, None] * BLOCK_D + dims[None, :],
+        )
+        k_transposed = tl.trans(k_tile)
+
+        for q_local_start in range(0, q_end - q_start, BLOCK_M // BLOCK_H):
+            q_group_start = q_start + q_local_start
+            score_ids = q_group_start + score_lanes
+            flat_rows = q_group_start.to(tl.int64) * BLOCK_H + rows
+            q = tl.load(
+                index_q_ptr + flat_rows[:, None] * BLOCK_D + dims[None, :],
+            ).to(tl.bfloat16)
+            weights = tl.load(weights_ptr + flat_rows).to(tl.float32)
+            dots = tl.dot(q, k_transposed, out_dtype=tl.float32)
+            dots_by_head = dots.reshape((BLOCK_M // BLOCK_H, BLOCK_H, BLOCK_K))
+            weights_by_head = weights.reshape((BLOCK_M // BLOCK_H, BLOCK_H))
+            scores = tl.sum(
+                tl.maximum(dots_by_head, 0.0, propagate_nan=tl.PropagateNan.ALL)
+                * weights_by_head[:, :, None],
+                axis=1,
+            )
+
+            key_ok = tl.load(key_valid_ptr + cache_rows) != 0
+            out_rows = (
+                score_ids.to(tl.int64)
+                + (score_ids // total_tokens).to(tl.int64) * OUT_GROUP_GAP
+            )
+            tl.store(
+                out_ptr + out_rows[:, None] * stride_out_row
+                + keys[None, :].to(tl.int64) * stride_out_col,
+                tl.where(key_ok[None, :], scores, 0.0),
+                mask=(score_ids[:, None] < q_end) & (keys[None, :] < seq_k),
+            )
+
+
+def _capture_event_barrier() -> None:
+    """Explicit device-side barrier for ACL-graph capture.
+
+    22_dev_step5 移植（2026-11-12，炸点⑤修复）：exp_dev 验证件原样移植。
+    910B2C scheduler 会重叠同 stream 背靠背任务（eager 被 host sync 掩蔽；
+    graph replay 无任何依赖），host synchronize 无法录进 ACL 图。record+wait
+    一对事件：capture 期转成 EVENT_RECORD/EVENT_WAIT 图节点，replay 时保持
+    生产者→消费者依赖。门 VLLM_STEP5_CAPTURE_STAGE_EVENT（默认开）。
+    """
+    if os.environ.get("VLLM_STEP5_CAPTURE_STAGE_EVENT", "1") != "1":
+        return
+    ev = torch.npu.Event()
+    ev.record()
+    torch.npu.current_stream().wait_event(ev)
+
+
+_host_sync_graph_runtime_warned = False
+
+
+def _warn_host_sync_in_graph_runtime() -> None:
+    """One-shot detector for the hardening below (blue 1792727000 item b)."""
+    global _host_sync_graph_runtime_warned
+    if _host_sync_graph_runtime_warned:
+        return
+    _host_sync_graph_runtime_warned = True
+    logging.getLogger(__name__).warning(
+        "_sync_host_ordering: hard torch.npu.synchronize() executed while "
+        "cudagraph_runtime_mode is not NONE and not capturing (host-executed "
+        "split-out segment). If this site enters graph replay the sync is "
+        "the 107027 family mine and must be reworked to an event barrier."
+    )
+
+
+def _sync_host_ordering() -> None:
+    """Host-side ordering between back-to-back kernel launches (910B2C
+    scheduler overlap workaround, see the call sites).
+
+    exp_dev 验证件原样移植（22_dev_step5 炸点⑤，2026-11-12）。三态：
+    - ACL graph capture: 录事件屏障进图（replay 依赖保持）；
+    - 图运行态下 host 执行段（PIECEWISE 拆分段）：硬设备同步；
+    - 纯 eager：硬同步（原始行为）。
+    """
+    try:
+        from vllm.forward_context import get_forward_context
+
+        fc = get_forward_context()
+    except Exception:
+        fc = None
+    if fc is not None and getattr(fc, "capturing", False):
+        _capture_event_barrier()
+        return
+    try:
+        from vllm.config import CUDAGraphMode
+
+        if fc is not None and fc.cudagraph_runtime_mode != CUDAGraphMode.NONE:
+            _warn_host_sync_in_graph_runtime()
+    except Exception:
+        pass
+    try:
+        if torch.npu.is_current_stream_capturing():
+            return
+    except Exception:
+        pass
+    torch.npu.synchronize()
+
+
 @triton.jit
 def _prepare_indexer_segments_scan(
     token_req_ptr,
@@ -1117,9 +1264,11 @@ def indexer_logits_paged(
         HAS_CACHE=mean_cache.shape[0] > 0, BLOCK_R=_PREP_BLOCK_R, BLOCK_D=block_d,
         compile_mode = "simd",
     )
-    # 910B2C: prepared_cache/key_valid hand-off to the indexer logits consumer.
-    if not get_current_hardware_profile().supports(HardwareCapability.STEP5_FP8_QUERY):
-        _sync_host_ordering()
+    # 22_dev_step5 炸点⑤（2026-11-12）：910B 同 stream 连续内核会被调度器重叠，
+    # _prepare_indexer_cache 写 prepared_cache/key_valid，消费者 _indexer_logits_kernel
+    # 读取——无屏障时 graph replay 期竞态读垃圾地址（MTE fault 507011，bs16 图首发）。
+    if _is_910b():
+        _sync_host_ordering()  # 910B2C: prepared_cache/key_valid hand-off
     segment_stride = triton.next_power_of_2(chunk_rows + 1)
     segments = torch.empty((q_chunks, segment_stride), device=index_q.device, dtype=torch.int32)
     segment_counts = torch.empty((q_chunks,), device=index_q.device, dtype=torch.int32)
@@ -1170,10 +1319,13 @@ def indexer_logits_paged(
             GROUPS=groups, CHUNK_ROWS=chunk_rows, SEGMENT_STRIDE=segment_stride, BLOCK_SCAN=min(512, segment_stride),
             A2=a2,
         )
-    # 910B2C: segments/counts hand-off to the indexer logits consumer.
-    if not get_current_hardware_profile().supports(HardwareCapability.STEP5_FP8_QUERY):
-        _sync_host_ordering()
-    _indexer_logits_kernel[grid](
+    # 22_dev_step5 炸点⑤（2026-11-12）：910B 同 stream 连续内核会被调度器重叠，
+    # segments/segment_counts 写方（scan/compact 或串行版）与消费者 _indexer_logits_kernel
+    # 读取——无屏障时 graph replay 期竞态读垃圾地址（MTE fault 507011）。
+    if _is_910b():
+        _sync_host_ordering()  # 910B2C: segments/counts hand-off
+    _idx_kernel = _indexer_logits_kernel_v2 if _IDX_V2 else _indexer_logits_kernel
+    _idx_kernel[grid](
         index_q, prepared_cache, weights, out, key_valid, token_to_req,
         segments, segment_counts, total_tokens, seq_k, padded_rows,
         token_to_req.stride(0), out.stride(0), out.stride(1),
@@ -2583,6 +2735,24 @@ def _mask_logits_by_lengths_(logits, lengths, sentinel) -> None:
     )
 
 
+# [22_dev_step5 2026-11-12] Pre-allocated 0-d threshold scalar (see
+# topk_select_new): per-call torch.tensor(device=...) is an H2D opapi copy
+# that aborts ACL graph capture (RT 107027).  One buffer per device.
+# (Constants lifted from topk_select_new locals so the helper can see them.)
+_SENTINEL = -1e30
+_SENTINEL_THRESHOLD = -1e29
+_SENTINEL_THRESHOLD_BUFFERS: dict[torch.device, torch.Tensor] = {}
+
+
+
+def _sentinel_threshold(device: torch.device) -> torch.Tensor:
+    buf = _SENTINEL_THRESHOLD_BUFFERS.get(device)
+    if buf is None:
+        buf = torch.full((), _SENTINEL_THRESHOLD, device=device)
+        _SENTINEL_THRESHOLD_BUFFERS[device] = buf
+    return buf
+
+
 def topk_select_new(
     logits: torch.Tensor, lengths: torch.Tensor, *, topk: int
 ) -> torch.Tensor:
@@ -2619,7 +2789,13 @@ def topk_select_new(
     # pathological broadcast path on 910B / triton-ascend (values > -1e29
     # measured ~32ms, same class as extract_slice / torch.sort). A 0-d tensor
     # scalar runs at ~0.05ms and is bit-identical.
-    valid = values > torch.tensor(SENTINEL_THRESHOLD, device=device)
+    # [22_dev_step5 2026-11-12] The 0-d tensor must be pre-allocated, NOT
+    # created per call: ``torch.tensor(..., device=device)`` is a host->device
+    # opapi copy whose internal rtStreamSynchronize aborts ACL graph capture
+    # (RT 107027 "stream is captured", FULL_DECODE_ONLY decode-graph capture on
+    # the last stage).  Cache the device scalar at module level (bit-identical
+    # value/dtype); capture-safe because the buffer exists before capture.
+    valid = values > _sentinel_threshold(device)
 
     # Build sort key directly: valid ids as-is, invalid -> INT_MAX so they
     # sit at the tail; invalid entries are restored to -1 sentinels below.

@@ -49,6 +49,7 @@ from vllm.config import VllmConfig
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
 from vllm.models.step5.sparse_summary_cache import Step5DSAScratchWorkspace
+
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionCGSupport,
