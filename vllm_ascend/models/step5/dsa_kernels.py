@@ -48,6 +48,40 @@ from vllm_ascend.device.hardware_profile import (
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num
 
 
+def _capture_event_barrier() -> None:
+    """Record+wait an event so producer->consumer ordering survives graph replay."""
+    if os.environ.get("VLLM_STEP5_CAPTURE_STAGE_EVENT", "1") != "1":
+        return
+    ev = torch.npu.Event()
+    ev.record()
+    torch.npu.current_stream().wait_event(ev)
+
+
+def _sync_host_ordering() -> None:
+    """Order back-to-back same-stream kernels on 910B2C.
+
+    The 910B2C scheduler may run consecutive same-stream kernels concurrently,
+    so a consumer can start before its producer finishes.  A real device sync
+    is required in eager; under ACL-graph capture an event barrier is used
+    instead because a host sync cannot be recorded.
+    """
+    try:
+        from vllm.forward_context import get_forward_context
+
+        fc = get_forward_context()
+    except Exception:  # noqa: BLE001
+        fc = None
+    if fc is not None and getattr(fc, "capturing", False):
+        _capture_event_barrier()
+        return
+    try:
+        if torch.npu.is_current_stream_capturing():
+            return
+    except Exception:  # noqa: BLE001
+        pass
+    torch.npu.synchronize()
+
+
 # Step-4 compresses every 8 consecutive tokens into one summary vector. The CuTe kernels
 # hard-specialize on this; we keep it a parameter but never exercise anything else.
 REGION_BLOCK_SIZE = 8
@@ -1083,6 +1117,9 @@ def indexer_logits_paged(
         HAS_CACHE=mean_cache.shape[0] > 0, BLOCK_R=_PREP_BLOCK_R, BLOCK_D=block_d,
         compile_mode = "simd",
     )
+    # 910B2C: prepared_cache/key_valid hand-off to the indexer logits consumer.
+    if not get_current_hardware_profile().supports(HardwareCapability.STEP5_FP8_QUERY):
+        _sync_host_ordering()
     segment_stride = triton.next_power_of_2(chunk_rows + 1)
     segments = torch.empty((q_chunks, segment_stride), device=index_q.device, dtype=torch.int32)
     segment_counts = torch.empty((q_chunks,), device=index_q.device, dtype=torch.int32)
@@ -1133,6 +1170,9 @@ def indexer_logits_paged(
             GROUPS=groups, CHUNK_ROWS=chunk_rows, SEGMENT_STRIDE=segment_stride, BLOCK_SCAN=min(512, segment_stride),
             A2=a2,
         )
+    # 910B2C: segments/counts hand-off to the indexer logits consumer.
+    if not get_current_hardware_profile().supports(HardwareCapability.STEP5_FP8_QUERY):
+        _sync_host_ordering()
     _indexer_logits_kernel[grid](
         index_q, prepared_cache, weights, out, key_valid, token_to_req,
         segments, segment_counts, total_tokens, seq_k, padded_rows,

@@ -33,6 +33,7 @@ import triton
 import triton.language as tl
 
 from vllm_ascend.worker.step5_csa_slot_manager import CSAMetadata
+from vllm_ascend.models.step5.dsa_kernels import _sync_host_ordering
 
 # Reuse the upstream Triton layout builder unchanged: it is device-agnostic
 # (pure Triton + torch) and bit-exact with the reference computation.
@@ -915,6 +916,10 @@ def csa_compact_prefill_update_default(
             num_warps=4,
             STORE_BF16=mean_cache.dtype is torch.bfloat16,
         )
+        # 910B race: the complete pass releases active slots while the
+        # incomplete pass allocates them; keep the two passes ordered.
+        if mean_cache.dtype is torch.bfloat16:
+            _sync_host_ordering()
 
 
 # ---------------------------------------------------------------------------

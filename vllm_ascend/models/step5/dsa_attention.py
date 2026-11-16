@@ -73,6 +73,7 @@ from vllm_ascend.worker.step5_csa_slot_manager import (
     CSASlotManager,
 )
 from vllm_ascend.models.step5.dsa_kernels import (
+    _sync_host_ordering,
     indexer_logits_paged,
     topk_select_new,
 )
@@ -1023,6 +1024,9 @@ class AscendStep5DSAImpl(AttentionImplBase[AscendStep5DSAMetadata]):
         layout = step_metadata.runtime_layout
         index_k = index_k[:num_tokens].contiguous()
         index_z = index_z[:num_tokens].contiguous()
+        # 910B2C: flush kernels below consume layout tensors written by upstream
+        # device ops; without ordering the assert after them can spin forever.
+        _sync_host_ordering()
         allocation_success = self._begin_csa_allocation_check(summary_cache)
         mean_cache = (
             summary_cache.mean_cache
