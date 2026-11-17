@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import dataclasses
+import os
 import weakref
 from collections.abc import Callable
 from contextlib import ExitStack
@@ -25,6 +26,9 @@ from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from ..utils import vllm_version_is, weak_ref_tensors
 
 _acl_graph_wrappers: weakref.WeakSet[Any] = weakref.WeakSet()
+# [22_dev_step5 exp_dev 移植 2026-11-12] exp_dev 版中的 decode 战役诊断代码
+# （A2-E event sync / P1B host-delay 探针 / P3 probe / draft graph pool /
+# draft replay sync skip）本次不同步（decode 优化方案另行迁移），已删除。
 _STREAM_RESOURCE_ERROR_CODE = "207008"
 _STREAM_RESOURCE_ERROR_MARKERS = (
     "insufficient_stream_resources",
@@ -184,7 +188,21 @@ class ACLGraphWrapper:
                 get_offloader().sync_prev_onload()
                 forward_context.capturing = True
                 try:
-                    with torch.npu.graph(aclgraph, pool=self.graph_pool):
+                    # [step5 probe] VLLM_ASCEND_CAPTURE_RELAXED=1 uses RELAXED capture
+                    # mode so capture-time host-copy ops (e.g. triton syncBlockLock H2D
+                    # init memcpy) are allowed instead of rejected with EE1016.
+                    # Ported 2026-10-22 from the validated K=0 FULL-graph recipe
+                    # (docs/ai/tmp/03_MTP关_图模式跑通.md); env-gated, default global.
+                    capture_error_mode = (
+                        "relaxed"
+                        if os.environ.get("VLLM_ASCEND_CAPTURE_RELAXED", "0") == "1"
+                        else "global"
+                    )
+                    with torch.npu.graph(
+                        aclgraph,
+                        pool=self.graph_pool,
+                        capture_error_mode=capture_error_mode,
+                    ):
                         # `output` is managed by pytorch's aclgraph pool
                         output = self.runnable(*args, **kwargs)
                         # Join offloader's copy stream after forward to avoid
@@ -250,6 +268,8 @@ class ACLGraphWrapper:
             )
 
         logger.info_once("Replaying aclgraph")
+        # 22_dev_step5 Round-1 诊断（2026-11-16）：回放计数器+时间戳+首个张量形状。
+        # 纪律要求：次数类证据用计数器，禁用 info_once 行。
         # In async scheduling or multi-threaded (MT) scenarios, it is possible that
         # the CPU's record event (from update_attn_params) for the iteration i completes
         # before the grph replay of iteration i-1.
@@ -261,6 +281,16 @@ class ACLGraphWrapper:
         # When FULL + EAGLE draft (merge path), replay does not need this barrier.
         is_draft_eagle = _EXTRA_CTX.is_draft_model and self.use_eagle
         need_sync = self.runtime_mode == CUDAGraphMode.FULL and not is_draft_eagle
+        # Ported 2026-10-22 from the validated K=3 FULL+MTP line
+        # (docs/ai/tmp/mtp_open/20261022_工作总结.md §14.12): FULL_DECODE_ONLY
+        # skips the barrier above, but the async input/param updates race
+        # with the replay.  Two observed symptoms on their online graph
+        # service: flaky MTE invalid-GM traps inside captured DSA kernels,
+        # and silent output degeneration (stale inputs read by the decode
+        # step).  The barrier is therefore ON BY DEFAULT for graph replay;
+        # set VLLM_STEP5_GRAPH_REPLAY_SYNC=0 only for experiments.
+        if os.environ.get("VLLM_STEP5_GRAPH_REPLAY_SYNC", "1") == "1":
+            need_sync = True
         if not self.enable_enpu and need_sync:
             torch.npu.current_stream().synchronize()
         entry.aclgraph.replay()

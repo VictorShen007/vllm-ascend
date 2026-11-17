@@ -15,6 +15,8 @@
 # limitations under the License.
 #
 
+import os
+
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import next_power_of_2
 
@@ -108,8 +110,17 @@ def rejection_greedy_sample_triton(
         is_greedy = tl.load(is_greedy_ptr + offset, mask=mask, other=0)
         is_greedy_mask = mask & (is_greedy != 0)
 
-    start_idx = tl.where(offset == 0, 0, tl.load(cu_num_draft_tokens_ptr + offset - 1, is_greedy_mask))
-    end_idx = tl.load(cu_num_draft_tokens_ptr + offset, is_greedy_mask)
+    # SG-STEP5: mask at the load, not tl.where. tl.where evaluates both arms,
+    # so offset==0 would form address (ptr-1) even though the value is
+    # discarded -- the 910B2C backend drops the mask on vector accesses and
+    # the OOB address became an MTE invalid-GM trap. Masked lanes get other=0.
+    start_idx = tl.load(cu_num_draft_tokens_ptr + offset - 1, mask=is_greedy_mask & (offset > 0), other=0)
+    # Mask the load itself: tl.where does not prevent reading before the
+    # buffer start (both arms are always evaluated), so lane offset == 0 must
+    # be masked out at the load. other=0 keeps num_draft_tokens deterministic
+    # (0) for masked lanes, which the per-position loop below relies on to
+    # skip them. [实验21 同事树移植 2026-11-12：K=1 图回放兼容修复族]
+    end_idx = tl.load(cu_num_draft_tokens_ptr + offset, is_greedy_mask, other=0)
     num_draft_tokens = end_idx - start_idx
 
     for pos in tl.range(0, BLOCK_SIZE):
@@ -203,8 +214,11 @@ def rejection_random_sample_kernel(
     mask = offsets < vec_len
     is_greedy = tl.load(is_greedy_ptr + offsets, mask, other=1)
     not_greedy_mask = is_greedy == 0
-    start_idxs = tl.where(offsets == 0, 0, tl.load(cu_num_draft_tokens_ptr + offsets - 1, not_greedy_mask))
-    end_idxs = tl.load(cu_num_draft_tokens_ptr + offsets, not_greedy_mask)
+    # Mask the load itself: tl.where does not prevent reading before the
+    # buffer start (both arms are always evaluated), so lane offsets == 0 must
+    # be masked out at the load. [实验21 同事树移植 2026-11-12]
+    start_idxs = tl.load(cu_num_draft_tokens_ptr + offsets - 1, mask=not_greedy_mask & (offsets > 0), other=0)
+    end_idxs = tl.load(cu_num_draft_tokens_ptr + offsets, not_greedy_mask, other=0)
     n_num_draft_tokens = end_idxs - start_idxs
 
     for req_i in range(BLOCK_SIZE):
@@ -368,8 +382,10 @@ def expand_kernel(
     offset = req_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     len_mask = offset < vec_len
 
-    start_idx = tl.where(offset == 0, 0, tl.load(cu_num_tokens_ptr + offset - 1, len_mask))
-    end_idx = tl.load(cu_num_tokens_ptr + offset, len_mask)
+    start_idx = tl.load(cu_num_tokens_ptr + offset - 1, mask=len_mask & (offset > 0), other=0)
+    # other=0 keeps num_tokens deterministic (0) for out-of-range lanes, which
+    # the store mask below relies on. [实验21 同事树移植 2026-11-12]
+    end_idx = tl.load(cu_num_tokens_ptr + offset, len_mask, other=0)
     num_tokens = end_idx - start_idx
 
     src_val = tl.load(input_ptr + offset, len_mask)
@@ -403,7 +419,8 @@ def sample_recovered_tokens_kernel(
     pos = tl.program_id(1)
 
     # Compute token index
-    start_idx = tl.where(req_idx == 0, 0, tl.load(cu_num_draft_tokens_ptr + req_idx - 1))
+    prev_req_idx = tl.maximum(req_idx - 1, 0)
+    start_idx = tl.where(req_idx == 0, 0, tl.load(cu_num_draft_tokens_ptr + prev_req_idx))
     end_idx = tl.load(cu_num_draft_tokens_ptr + req_idx)
     num_draft_tokens = end_idx - start_idx
 
@@ -528,7 +545,21 @@ def rejection_greedy_sample_with_triton(
 ):
     vec_len = output_token_ids.shape[0]
 
-    if min(num_draft_tokens) == 1 and max(num_draft_tokens) == 1 and is_greedy is None:
+    # [实验21 MTP=1 挂死修正 2026-11-12] rejection_greedy_sample_spec_len_1_triton
+    # 在 K=1 图回放下 vector core 自旋超时 507034（MTE bad-address，plog aivec
+    # 签名 symbol=+0x2dc；同事树 setup.md:117「通用采样内核（K=1 图回放兼容）」
+    # 交叉验证，同事以 VLLM_STEP5_REJECT_GENERIC=1 绕开）。默认改走通用核
+    # rejection_greedy_sample_triton（MTP=3 生产路径，K=1 语义等价：
+    # cu_num_draft_tokens 步长 1）；env VLLM_STEP5_REJECT_SPEC_LEN1=1 opt-in
+    # 回退 spec_len_1 专用核（逃生口，保留同事 VLLM_STEP5_REJECT_GENERIC=1
+    # 语义兼容：其值为 1 时同样强制通用核）。
+    if (
+        min(num_draft_tokens) == 1
+        and max(num_draft_tokens) == 1
+        and is_greedy is None
+        and os.environ.get("VLLM_STEP5_REJECT_SPEC_LEN1") == "1"
+        and os.environ.get("VLLM_STEP5_REJECT_GENERIC") != "1"
+    ):
         rejection_greedy_sample_spec_len_1_triton[(grid,)](
             output_token_ids,
             draft_token_ids,
