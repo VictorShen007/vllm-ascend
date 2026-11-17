@@ -25,6 +25,11 @@ export VLLM_STEP5_SWIGLU_BLOCK_M=0
 export VLLM_STEP4_ENABLE_FA3=0
 echo "[step5-ws] FUSE_INDEXER_NORM_ROPE=$VLLM_STEP4_FUSE_INDEXER_NORM_ROPE FUSE_QK_NORM_ROPE=$VLLM_STEP4_FUSE_QK_NORM_ROPE"
 
+# row-parallel GEMM + TP all-reduce 融合（npu_mm_all_reduce_base）；回退设为 0
+export VLLM_ASCEND_MM_ALL_REDUCE_FUSION=1
+# PP 层划分：23/23/23/23（合计 92 层，按 GBSA 加权成本最优）
+export VLLM_PP_LAYER_PARTITION=23,23,23,23
+
 export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
 export VLLM_USE_V1=1
 export PYTORCH_NPU_ALLOC_CONF="expandable_segments:True"
@@ -41,9 +46,9 @@ export LD_PRELOAD=/lib/x86_64-linux-gnu/libjemalloc.so.2
 
 MTP=${MTP:-0}
 PORT=${PORT:-8000}
-GMU=${GMU:-0.9}
+GMU=${GMU:-0.93}
 MBT=${MBT:-16384}
-MAXLEN=${MAXLEN:-131072}
+MAXLEN=${MAXLEN:-32768}
 if [ "$MTP" -gt 0 ]; then
   SPEC_ARGS="--spec-method step5_mtp --spec-tokens $MTP"
 else
@@ -65,7 +70,8 @@ LOG_FILE=$LOG_DIR/step5_pp4tp4_eager_ws_mtp${MTP}_${LOG_TS}.log
 nohup vllm serve "$MODEL_PATH" \
   --hf-config-path "$HF_CONFIG_DIR" \
   --trust-remote-code \
-  --served-model-name "step5-preview-b" \
+  --served-model-name "step5" \
+  --disable-custom-all-reduce \
   --tensor-parallel-size 4 \
   --pipeline-parallel-size 4 \
   --distributed-executor-backend mp \
@@ -73,7 +79,7 @@ nohup vllm serve "$MODEL_PATH" \
   --enforce-eager \
   --max-model-len "$MAXLEN" \
   --max-num-batched-tokens "$MBT" \
-  --max-num-seqs 64 \
+  --max-num-seqs 128 \
   --gpu-memory-utilization "$GMU" \
   --no-enable-prefix-caching \
   --no-scheduler-reserve-full-isl \
@@ -82,6 +88,7 @@ nohup vllm serve "$MODEL_PATH" \
   --reasoning-parser step5 \
   --enable-auto-tool-choice \
   --tool-call-parser step5 \
+  --quantization=compressed-tensors \
   $SPEC_ARGS \
   > "$LOG_FILE" 2>&1 &
 
