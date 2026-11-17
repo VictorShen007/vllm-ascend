@@ -284,8 +284,10 @@ class MMARRowParallelOp(CustomRowParallelOp):
     shapes (bf16, ND weight). Only the plain unquantized 2-D case is fused;
     quantized layers, bias, 3-D inputs and NZ weights fall back to the original
     GEMM + ``comm_group.all_reduce`` path. Full-attention (DSA) layers are
-    excluded entirely: their prefill attention output may contain NaNs, which
-    the fused kernel would propagate (see ``_is_full_attention_layer``).
+    fused as well: the DSA impl zeroes the padded tail rows of the attention
+    output before ``o_proj``, so no allocator-garbage NaN can reach the fused
+    kernel. MTP layers stay on the two-step path (MTP is disabled in the
+    validated serving config).
     """
 
     _SUPPORTED_WORLD_SIZES = (2, 4, 8)
@@ -448,6 +450,31 @@ def _is_full_attention_layer(prefix: str) -> bool:
     return layer_types[layer_idx] == "full_attention"
 
 
+def _is_mtp_layer(prefix: str) -> bool:
+    """True for layer indices past the dense stack (MTP layers).
+
+    MTP stays on the two-step path in the current serving config (MTP is
+    disabled); the DSA padding-tail fix below covers the regular full-attention
+    layers, so those can use the fused MM + all-reduce.
+    """
+    match = re.search(r"(?:^|\.)layers\.(\d+)\.", prefix)
+    if match is None:
+        return False
+    layer_idx = int(match.group(1))
+    try:
+        from vllm.config import get_current_vllm_config
+
+        hf_config = get_current_vllm_config().model_config.hf_text_config
+        layer_types = getattr(hf_config, "layer_types_with_mtp", None) or getattr(
+            hf_config, "layer_types", None
+        )
+    except Exception:  # noqa: BLE001 - no vllm config (UTs): keep the default
+        return False
+    if not layer_types:
+        return False
+    return layer_idx >= len(layer_types)
+
+
 def _get_row_parallel_op(
     prefix, layer
 ) -> MLPRowParallelOp | OProjRowParallelOp | DSV4OProjRowParallelOp | MMARRowParallelOp | None:
@@ -457,7 +484,7 @@ def _get_row_parallel_op(
         return MLPRowParallelOp(layer)
     if "o_proj" in prefix and oproj_tp_enable():
         return OProjRowParallelOp(layer)
-    if envs.VLLM_ASCEND_MM_ALL_REDUCE_FUSION and not _is_full_attention_layer(prefix):
+    if envs.VLLM_ASCEND_MM_ALL_REDUCE_FUSION and not _is_mtp_layer(prefix):
         return MMARRowParallelOp(layer)
     return None
 

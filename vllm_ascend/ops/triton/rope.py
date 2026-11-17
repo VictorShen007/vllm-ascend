@@ -34,12 +34,15 @@ def _triton_rope(
     cos_sin_row_stride,
     pos_ptr,
     num_tokens,
+    nblocks,
     n_qh: tl.constexpr,
     n_kh: tl.constexpr,
     hd: tl.constexpr,
     rope_dim: tl.constexpr,
     pad_rope_dim: tl.constexpr,
     BLOCK_SIZE_HEAD: tl.constexpr,
+    BLOCK_SIZE_HEAD_K: tl.constexpr,
+    BLOCK_ROWS: tl.constexpr,
     IS_NEOX_STYLE: tl.constexpr,
     USE_COS_SIN: tl.constexpr,
 ):
@@ -48,6 +51,12 @@ def _triton_rope(
     It supports rope_dim != head_dim scenario.
     It supports both neox style and non-neox style rope computation.
     q/k head dimensions are tiled with BLOCK_SIZE_HEAD to avoid UB overflow.
+
+    BLOCK_ROWS rows are processed per loop iteration to hide the per-row
+    load -> compute -> store latency (single-row iterations left the vector
+    pipes at ~40% on the Step5 prefill shape).  K uses its own head tile
+    (BLOCK_SIZE_HEAD_K) because MQA/DSA checkpoints have n_kh=1 and a 16-head
+    tile would spend 15/16 of the vector lanes on masked-out work.
 
     Input tensor layout assumptions:
 
@@ -73,111 +82,141 @@ def _triton_rope(
         return torch.stack((o1, o2), dim=-1).flatten(-2)
     """
     pid = tl.program_id(0).to(tl.int64)
-    row_block_size = tl.num_programs(0)
+    nprog = tl.num_programs(0)
 
-    for row_idx in tl.range(pid, num_tokens, row_block_size):
-        q_row_start_ptr = q_ptr + row_idx * q_row_stride
-        k_row_start_ptr = k_ptr + row_idx * k_row_stride
+    row_off = tl.arange(0, BLOCK_ROWS)
+    lane = tl.arange(0, pad_rope_dim // 2)
+    # cos_sin_cache rows are exactly rope_dim wide (cos | sin), NOT padded
+    # to pad_rope_dim: read sin at rope-relative offsets. When rope_dim is
+    # a power of two this is identical to arange(pad/2, pad).
+    sin_lane = lane + (rope_dim // 2)
+    lane_mask = lane < (rope_dim // 2)
 
-        # ####################################################################
-        # get the cos(mθ_{i...d/2}) and sin(mθ_{i...d/2}) for token position
-        # m of this program instance
-        # ####################################################################
-        cos_offsets = tl.arange(0, pad_rope_dim // 2)
-        # cos_sin_cache rows are exactly rope_dim wide (cos | sin), NOT padded
-        # to pad_rope_dim: read sin at rope-relative offsets. When rope_dim is
-        # a power of two this is identical to arange(pad/2, pad).
-        sin_offsets = tl.arange(0, pad_rope_dim // 2) + (rope_dim // 2)
-        cos_mask = cos_offsets < (rope_dim // 2)
+    for row_block in tl.range(pid, nblocks, nprog):
+        rows = row_block * BLOCK_ROWS + row_off
+        row_mask = rows < num_tokens
+        cos_mask = row_mask[:, None] & lane_mask[None, :]
+
         if USE_COS_SIN:
-            pos_idx = tl.load(pos_ptr + row_idx).to(tl.int64)
-            cos_start_ptr = cos_sin_ptr + pos_idx * cos_sin_row_stride
-            cos_row = tl.load(cos_start_ptr + cos_offsets, mask=cos_mask, other=0).to(tl.float32)
-            sin_row = tl.load(cos_start_ptr + sin_offsets, mask=cos_mask, other=0).to(tl.float32)
+            pos_idx = tl.load(pos_ptr + rows, mask=row_mask, other=0).to(tl.int64)
+            cos_start_ptr = cos_sin_ptr + pos_idx[:, None] * cos_sin_row_stride
+            cos_row = tl.load(cos_start_ptr + lane[None, :], mask=cos_mask, other=0).to(tl.float32)
+            sin_row = tl.load(cos_start_ptr + sin_lane[None, :], mask=cos_mask, other=0).to(tl.float32)
         else:
-            cos_start_ptr = cos_ptr + row_idx * cos_row_stride
-            sin_start_ptr = sin_ptr + row_idx * sin_row_stride
-            cos_row = tl.load(cos_start_ptr + cos_offsets, mask=cos_mask, other=0).to(tl.float32)
-            sin_row = tl.load(sin_start_ptr + cos_offsets, mask=cos_mask, other=0).to(tl.float32)
+            cos_start_ptr = cos_ptr + rows[:, None] * cos_row_stride
+            sin_start_ptr = sin_ptr + rows[:, None] * sin_row_stride
+            cos_row = tl.load(cos_start_ptr + lane[None, :], mask=cos_mask, other=0).to(tl.float32)
+            sin_row = tl.load(sin_start_ptr + lane[None, :], mask=cos_mask, other=0).to(tl.float32)
+
+        # [BLOCK_ROWS, 1, pad/2]: broadcast over the head tile below.
+        cos_row = cos_row[:, None, :]
+        sin_row = sin_row[:, None, :]
 
         # ####################################################################
         # Tile over q heads in chunks of BLOCK_SIZE_HEAD
         # ####################################################################
-        for q_head_base in tl.range(0, n_qh, BLOCK_SIZE_HEAD):
-            q_tile_start_ptr = q_row_start_ptr + q_head_base * hd
-            q_heads = tl.arange(0, BLOCK_SIZE_HEAD)
-            if IS_NEOX_STYLE:
-                first_half_q_offsets = q_heads[:, None] * hd + tl.arange(0, pad_rope_dim // 2)[None, :]
-                first_q_mask = ((q_head_base + q_heads)[:, None] < n_qh) & (
-                    tl.arange(0, pad_rope_dim // 2)[None, :] < (rope_dim // 2)
+        q_heads = tl.arange(0, BLOCK_SIZE_HEAD)
+        if IS_NEOX_STYLE:
+            for q_head_base in tl.range(0, n_qh, BLOCK_SIZE_HEAD):
+                q_tile_start_ptr = (
+                    q_ptr
+                    + rows[:, None, None] * q_row_stride
+                    + (q_head_base + q_heads)[None, :, None] * hd
                 )
-                q_tile_1 = tl.load(q_tile_start_ptr + first_half_q_offsets, mask=first_q_mask, other=0).to(
-                    sin_row.dtype
+                q_mask = (
+                    row_mask[:, None, None]
+                    & ((q_head_base + q_heads)[None, :, None] < n_qh)
+                    & lane_mask[None, None, :]
                 )
-                second_half_q_offsets = first_half_q_offsets + (rope_dim // 2)
-                second_q_mask = first_q_mask
-                q_tile_2 = tl.load(q_tile_start_ptr + second_half_q_offsets, mask=second_q_mask, other=0).to(
-                    sin_row.dtype
+                first_half = tl.load(q_tile_start_ptr + lane[None, None, :], mask=q_mask, other=0).to(
+                    tl.float32
                 )
-                new_q_tile_1 = q_tile_1 * cos_row - q_tile_2 * sin_row
-                tl.store(q_tile_start_ptr + first_half_q_offsets, new_q_tile_1, mask=first_q_mask)
-                new_q_tile_2 = q_tile_2 * cos_row + q_tile_1 * sin_row
-                tl.store(q_tile_start_ptr + second_half_q_offsets, new_q_tile_2, mask=second_q_mask)
-            else:
-                pair_offsets = (
-                    q_heads[:, None, None] * hd
-                    + (2 * tl.arange(0, pad_rope_dim // 2)[None, :, None])
-                    + tl.arange(0, 2)[None, None, :]
+                second_half = tl.load(
+                    q_tile_start_ptr + lane[None, None, :] + (rope_dim // 2), mask=q_mask, other=0
+                ).to(tl.float32)
+                tl.store(
+                    q_tile_start_ptr + lane[None, None, :],
+                    first_half * cos_row - second_half * sin_row,
+                    mask=q_mask,
                 )
-                pair_mask = ((q_head_base + q_heads)[:, None, None] < n_qh) & (
-                    tl.arange(0, pad_rope_dim // 2)[None, :, None] < (rope_dim // 2)
+                tl.store(
+                    q_tile_start_ptr + lane[None, None, :] + (rope_dim // 2),
+                    second_half * cos_row + first_half * sin_row,
+                    mask=q_mask,
                 )
-                q_tile = tl.load(q_tile_start_ptr + pair_offsets, mask=pair_mask, other=0).to(sin_row.dtype)
+        else:
+            pair_offsets = (2 * lane)[None, None, :, None] + tl.arange(0, 2)[None, None, None, :]
+            for q_head_base in tl.range(0, n_qh, BLOCK_SIZE_HEAD):
+                q_tile_start_ptr = (
+                    q_ptr
+                    + rows[:, None, None, None] * q_row_stride
+                    + (q_head_base + q_heads)[None, :, None, None] * hd
+                )
+                q_mask = (
+                    row_mask[:, None, None, None]
+                    & ((q_head_base + q_heads)[None, :, None, None] < n_qh)
+                    & lane_mask[None, None, :, None]
+                )
+                q_tile = tl.load(q_tile_start_ptr + pair_offsets, mask=q_mask, other=0).to(tl.float32)
                 q_tile_1, q_tile_2 = tl.split(q_tile)
-                new_q_tile_1 = q_tile_1 * cos_row - q_tile_2 * sin_row
-                new_q_tile_2 = q_tile_2 * cos_row + q_tile_1 * sin_row
-                q_tile_out = tl.join(new_q_tile_1, new_q_tile_2)
-                tl.store(q_tile_start_ptr + pair_offsets, q_tile_out, mask=pair_mask)
+                q_tile_out = tl.join(
+                    q_tile_1 * cos_row - q_tile_2 * sin_row,
+                    q_tile_2 * cos_row + q_tile_1 * sin_row,
+                )
+                tl.store(q_tile_start_ptr + pair_offsets, q_tile_out, mask=q_mask)
 
         # ####################################################################
-        # Tile over k heads in chunks of BLOCK_SIZE_HEAD
+        # Tile over k heads in chunks of BLOCK_SIZE_HEAD_K
         # ####################################################################
-        for k_head_base in tl.range(0, n_kh, BLOCK_SIZE_HEAD):
-            k_tile_start_ptr = k_row_start_ptr + k_head_base * hd
-            k_heads = tl.arange(0, BLOCK_SIZE_HEAD)
-            if IS_NEOX_STYLE:
-                first_half_k_offsets = k_heads[:, None] * hd + tl.arange(0, pad_rope_dim // 2)[None, :]
-                first_k_mask = ((k_head_base + k_heads)[:, None] < n_kh) & (
-                    tl.arange(0, pad_rope_dim // 2)[None, :] < (rope_dim // 2)
+        k_heads = tl.arange(0, BLOCK_SIZE_HEAD_K)
+        if IS_NEOX_STYLE:
+            for k_head_base in tl.range(0, n_kh, BLOCK_SIZE_HEAD_K):
+                k_tile_start_ptr = (
+                    k_ptr
+                    + rows[:, None, None] * k_row_stride
+                    + (k_head_base + k_heads)[None, :, None] * hd
                 )
-                k_tile_1 = tl.load(k_tile_start_ptr + first_half_k_offsets, mask=first_k_mask, other=0).to(
-                    sin_row.dtype
+                k_mask = (
+                    row_mask[:, None, None]
+                    & ((k_head_base + k_heads)[None, :, None] < n_kh)
+                    & lane_mask[None, None, :]
                 )
-                second_half_k_offsets = first_half_k_offsets + (rope_dim // 2)
-                second_k_mask = first_k_mask
-                k_tile_2 = tl.load(k_tile_start_ptr + second_half_k_offsets, mask=second_k_mask, other=0).to(
-                    sin_row.dtype
+                first_half = tl.load(k_tile_start_ptr + lane[None, None, :], mask=k_mask, other=0).to(
+                    tl.float32
                 )
-                new_k_tile_1 = k_tile_1 * cos_row - k_tile_2 * sin_row
-                tl.store(k_tile_start_ptr + first_half_k_offsets, new_k_tile_1, mask=first_k_mask)
-                new_k_tile_2 = k_tile_2 * cos_row + k_tile_1 * sin_row
-                tl.store(k_tile_start_ptr + second_half_k_offsets, new_k_tile_2, mask=second_k_mask)
-            else:
-                pair_offsets = (
-                    k_heads[:, None, None] * hd
-                    + (2 * tl.arange(0, pad_rope_dim // 2)[None, :, None])
-                    + tl.arange(0, 2)[None, None, :]
+                second_half = tl.load(
+                    k_tile_start_ptr + lane[None, None, :] + (rope_dim // 2), mask=k_mask, other=0
+                ).to(tl.float32)
+                tl.store(
+                    k_tile_start_ptr + lane[None, None, :],
+                    first_half * cos_row - second_half * sin_row,
+                    mask=k_mask,
                 )
-                pair_mask = ((k_head_base + k_heads)[:, None, None] < n_kh) & (
-                    tl.arange(0, pad_rope_dim // 2)[None, :, None] < (rope_dim // 2)
+                tl.store(
+                    k_tile_start_ptr + lane[None, None, :] + (rope_dim // 2),
+                    second_half * cos_row + first_half * sin_row,
+                    mask=k_mask,
                 )
-                k_tile = tl.load(k_tile_start_ptr + pair_offsets, mask=pair_mask, other=0).to(sin_row.dtype)
+        else:
+            pair_offsets = (2 * lane)[None, None, :, None] + tl.arange(0, 2)[None, None, None, :]
+            for k_head_base in tl.range(0, n_kh, BLOCK_SIZE_HEAD_K):
+                k_tile_start_ptr = (
+                    k_ptr
+                    + rows[:, None, None, None] * k_row_stride
+                    + (k_head_base + k_heads)[None, :, None, None] * hd
+                )
+                k_mask = (
+                    row_mask[:, None, None, None]
+                    & ((k_head_base + k_heads)[None, :, None, None] < n_kh)
+                    & lane_mask[None, None, :, None]
+                )
+                k_tile = tl.load(k_tile_start_ptr + pair_offsets, mask=k_mask, other=0).to(tl.float32)
                 k_tile_1, k_tile_2 = tl.split(k_tile)
-
-                new_k_tile_1 = k_tile_1 * cos_row - k_tile_2 * sin_row
-                new_k_tile_2 = k_tile_2 * cos_row + k_tile_1 * sin_row
-                k_tile_out = tl.join(new_k_tile_1, new_k_tile_2)
-                tl.store(k_tile_start_ptr + pair_offsets, k_tile_out, mask=pair_mask)
+                k_tile_out = tl.join(
+                    k_tile_1 * cos_row - k_tile_2 * sin_row,
+                    k_tile_2 * cos_row + k_tile_1 * sin_row,
+                )
+                tl.store(k_tile_start_ptr + pair_offsets, k_tile_out, mask=k_mask)
 
 
 @triton.jit
@@ -286,8 +325,17 @@ def rope_forward_triton(
     large_head_dim_threshold, large_head_block_size = 192, 16
     if head_dim >= large_head_dim_threshold:
         BLOCK_SIZE_HEAD = min(BLOCK_SIZE_HEAD, large_head_block_size)
+    # MQA/DSA checkpoints have n_kv_head == 1; a 16-head k tile would spend
+    # 15/16 of the vector lanes on masked work.  Tile k independently.
+    BLOCK_SIZE_HEAD_K = min(BLOCK_SIZE_HEAD, triton.next_power_of_2(max(1, n_kv_head)))
+    # Multi-row tiles hide the per-row load/compute/store latency (measured
+    # 0.50x on the Step5 16384x16x192 shape, bit-identical).  Enable only for
+    # the NeoX large-head-dim shape validated on A2/A3: rows=8 overflows the
+    # 192KB UB, and other shapes keep the single-row path.
+    BLOCK_ROWS = 4 if (is_neox_style and head_dim >= large_head_dim_threshold) else 1
+    nblocks = (num_tokens + BLOCK_ROWS - 1) // BLOCK_ROWS
     num_vectorcore = get_vectorcore_num()
-    n_row = min(num_tokens, num_vectorcore)
+    n_row = max(1, min(nblocks, num_vectorcore))
 
     if cos_sin_cache is not None and positions is not None:
         assert positions.shape[0] == num_tokens
@@ -306,12 +354,15 @@ def rope_forward_triton(
             cos_sin_cache.stride(0),
             positions,
             num_tokens,
+            nblocks,
             n_q_head,
             n_kv_head,
             head_dim,
             rope_dim,
             pad_rope_dim,
             BLOCK_SIZE_HEAD=BLOCK_SIZE_HEAD,
+            BLOCK_SIZE_HEAD_K=BLOCK_SIZE_HEAD_K,
+            BLOCK_ROWS=BLOCK_ROWS,
             IS_NEOX_STYLE=is_neox_style,
             USE_COS_SIN=True,
         )
@@ -338,12 +389,15 @@ def rope_forward_triton(
             None,
             None,
             num_tokens,
+            nblocks,
             n_q_head,
             n_kv_head,
             head_dim,
             rope_dim,
             pad_rope_dim,
             BLOCK_SIZE_HEAD=BLOCK_SIZE_HEAD,
+            BLOCK_SIZE_HEAD_K=BLOCK_SIZE_HEAD_K,
+            BLOCK_ROWS=BLOCK_ROWS,
             IS_NEOX_STYLE=is_neox_style,
             USE_COS_SIN=False,
         )

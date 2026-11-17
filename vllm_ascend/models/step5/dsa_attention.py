@@ -1680,4 +1680,12 @@ class AscendStep5DSAImpl(AttentionImplBase[AscendStep5DSAMetadata]):
                 output=output,
                 token_offset=start,
             )
+        # The decode/prefill impls above write only the live rows
+        # [0, num_tokens).  Rows past that come from a padded token batch
+        # (sequence-parallel / DSA-CP / DP padding) and stay allocator garbage
+        # (often NaN) in the caller's torch.empty buffer.  Those rows are
+        # sliced off downstream, so zeroing is numerically neutral for valid
+        # tokens, and it keeps NaN out of the fused MM + all-reduce path.
+        if num_tokens < output.shape[0]:
+            output[num_tokens:].zero_()
         return output
