@@ -22,9 +22,17 @@ export ASCEND_CUSTOM_OPP_PATH=/usr/local/Ascend/cann-9.1.0/opp/vendors/step5_910
 export VLLM_VERSION=0.27.0
 export HCCL_CONNECT_TIMEOUT=7200
 
-# 融合核开关（3.2.2 定版口径：全部走非融合路径）
-export VLLM_STEP4_FUSE_INDEXER_NORM_ROPE=0
-export VLLM_STEP4_FUSE_QK_NORM_ROPE=0
+# 融合核开关（2026-11-17 实验4 定版：QK 融合常开）
+# - QK_NORM_ROPE=1 常开（用户裁定）：ITL p50 111→101.43ms（-9.5%），TPS 带内
+#   408，Accept 2.83，精度 PASS——新基线 p50=101.43ms（23_decode_opt_sync）
+# - INDEXER_NORM_ROPE=1 常开（2026-11-18 合并）：单一门控，命中即走 indexer
+#   norm+rope 重写内核（常规 load/store 形态），ITL p50 101.43→98.08/98.50
+#   （-3.3%），TPS/Accept 带内，精度 4/4 PASS（23_decode_opt_sync 实验4ARW/5
+#   转正，VLLM_STEP5_INDEXER_FUSED_RW 门已并入本门控）。原 make_block_ptr
+#   融合版 910B2C+triton3.2.2 设备级死锁，分支已删除——勿回退
+# - SWIGLU_BLOCK_M=0 维持：auto(-1) 对 decode 无收益（TPS 387 微负）
+export VLLM_STEP4_FUSE_INDEXER_NORM_ROPE=1
+export VLLM_STEP4_FUSE_QK_NORM_ROPE=1
 export VLLM_STEP5_SWIGLU_BLOCK_M=0
 export VLLM_STEP5_IDX_V2=1
 # [2026-11-17 注] IDX_V2=1 使图模式 decode 走 v2 向量化 indexer 核；eager prefill
