@@ -104,7 +104,7 @@ from vllm_ascend.models.step5.dsa_attention import (
 
 from vllm_ascend.models.step5.fused_add_rms_norm import fused_add_rms_norm_cast
 from vllm_ascend.models.step5.fused_qknorm_rope import (
-    fused_indexer_qkz_norm_rope,
+    fused_indexer_qkz_rw,
     fused_qknorm_rope,
 )
 from vllm_ascend.models.step5.summary_cache import AscendStep5SparseSummaryCacheLayer
@@ -353,25 +353,16 @@ class AscendStep5DSAAttention(nn.Module, AttentionLayerBase):
         )
 
         # --- indexer fused norm+rope switch --------------------------------
+        # [2026-11-18 合并] 单一门控 VLLM_STEP4_FUSE_INDEXER_NORM_ROPE（默认开）：
+        # 命中即走重写内核 fused_indexer_qkz_rw（常规 load/store 形态）。原
+        # make_block_ptr 融合版在 910B2C+triton3.2.2 设备级死锁，已判死删除
+        # （23_decode_opt_sync 实验4A/5 转正）。置 0 走非融合链（eager prefill 口径）。
         indexer_rope_dim = int(sparse_config.sparse_indexer_rope_dim)
         self.use_fused_indexer_norm_rope = (
             os.environ.get("VLLM_STEP4_FUSE_INDEXER_NORM_ROPE", "1") == "1"
             and indexer_rope_dim > 0
             and indexer_rope_dim < proxy_dim
         )
-        if self.use_fused_indexer_norm_rope:
-            self._indexer_rotary_dim = indexer_rope_dim
-            self._indexer_num_q_heads = int(
-                sparse_config.sparse_indexer_num_heads
-            ) // int(sparse_config.index_tp_size)
-            self._indexer_num_k_heads = int(
-                sparse_config.sparse_indexer_num_k_heads
-            )
-            self._indexer_zero_centered = zero_centered
-            indexer_rotary_cache = self.sparse_indexer_rotary_emb.cos_sin_cache
-            self._indexer_rope_cos, self._indexer_rope_sin = (
-                indexer_rotary_cache.chunk(2, dim=-1)
-            )
 
         # --- vLLM attention-layer plumbing (minimax_m3 pattern) ---------------
         self.layer_name = f"{prefix}.attn"
@@ -519,36 +510,33 @@ class AscendStep5DSAAttention(nn.Module, AttentionLayerBase):
         heads_per_group = num_index_q_heads // self.num_kv_heads
 
         if self.use_fused_indexer_norm_rope:
-            index_q, index_k, index_z = fused_indexer_qkz_norm_rope(
+            # [23_decode_opt_sync 实验4A 2026-11-17] 重写版（常规 load/store 形态，
+            # 规避 block_ptr 误编译死锁）：poke-3 对拍 q/k<=9.5e-07/z 逐位一致。
+            # ITL p50 101.43→98.08/98.50（-3.3%），TPS/Accept 带内，精度 4/4 PASS。
+            # [2026-11-18 合并] VLLM_STEP5_INDEXER_FUSED_RW 门已并入本门控（默认开）；
+            # 原 make_block_ptr 融合版在该栈设备级死锁，分支已删除勿再启用。
+            _rw_cache = self.sparse_indexer_rotary_emb.cos_sin_cache
+            _rw_cos, _rw_sin = _rw_cache.chunk(2, dim=-1)
+            index_q, index_k, index_z = fused_indexer_qkz_rw(
                 index_q,
                 index_k,
                 index_z,
                 self.sparse_indexer_q_norm.weight,
                 self.sparse_indexer_k_norm.weight,
-                self._indexer_rope_cos,
-                self._indexer_rope_sin,
+                self.sparse_indexer_k_norm.bias,
+                _rw_cos,
+                _rw_sin,
                 positions,
-                q_norm_bias=None,
-                k_norm_bias=self.sparse_indexer_k_norm.bias,
-                head_dim=proxy_dim,
                 num_q_heads=num_index_q_heads,
-                num_k_heads=num_index_k_heads,
-                rotary_dim=self._indexer_rotary_dim,
+                head_dim=proxy_dim,
+                rotary_dim=int(self.sparse_indexer_rotary_emb.rotary_dim),
                 eps=self.sparse_indexer_q_norm.variance_epsilon,
-                q_norm_weight_bias=1.0 if self._indexer_zero_centered else 0.0,
-                k_norm_weight_bias=0.0,
-                subtract_mean_q=False,
-                subtract_mean_k=True,
             )
             index_q = index_q.reshape(
                 num_tokens, self.num_kv_heads, heads_per_group, proxy_dim
             )
-            index_k = index_k.reshape(
-                num_tokens, num_index_k_heads, proxy_dim
-            )
-            index_z = index_z.reshape(
-                num_tokens, num_index_k_heads, proxy_dim
-            )
+            index_k = index_k.reshape(num_tokens, num_index_k_heads, proxy_dim)
+            index_z = index_z.reshape(num_tokens, num_index_k_heads, proxy_dim)
         else:
             index_k = self.sparse_indexer_k_norm(index_k.contiguous())
             index_q = index_q.view(

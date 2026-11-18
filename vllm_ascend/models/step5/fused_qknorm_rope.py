@@ -834,3 +834,105 @@ def fused_indexer_qkz_norm_rope(
         subtract_mean_q=subtract_mean_q,
         subtract_mean_k=subtract_mean_k,
     )
+
+
+# ====== [23_decode_opt_sync 实验4A 2026-11-17] indexer norm+rope 重写内核 ======
+# 原 fused_indexer_qkz_norm_rope（make_block_ptr 形态）在 910B2C + triton3.2.2
+# 设备级死锁（demo/poke-2 全形状 eager 复现）。本重写按「方案重写」纪律：
+# 常规 tl.load/tl.store + 静态 constexpr 分块（与 77eaff2 向量化形态同风格，
+# 规避 block_ptr lowering 误编译家族），语义与 else 参照链逐算子对齐
+# （q: per-head RMSNorm(w+1)+neox partial rope；k: LayerNorm+rope；z: 直通）。
+# poke-3 对拍：q/k max_abs_diff<=9.5e-07（fp32 尾数级）、z 逐位一致。
+# 门 VLLM_STEP5_INDEXER_FUSED_RW 默认 0（opt-in，boot A/B 后定版）。
+@triton.jit
+def _indexer_qkz_rw_kernel(
+    q_ptr, k_ptr, z_ptr, qo_ptr, ko_ptr, zo_ptr,
+    qw_ptr, kw_ptr, kb_ptr, cos_ptr, sin_ptr, pos_ptr,
+    stride_q, stride_k, stride_z, stride_qo, stride_ko, stride_zo,
+    stride_cos, stride_sin,
+    eps,
+    H: tl.constexpr, D: tl.constexpr, RD: tl.constexpr,
+):
+    row = tl.program_id(0)
+    part = tl.program_id(1)
+    half: tl.constexpr = RD // 2
+    d = tl.arange(0, D)
+    d2 = tl.arange(0, half)
+    if part == 0:
+        for hh in tl.static_range(H):
+            x = tl.load(q_ptr + row * stride_q + hh * D + d).to(tl.float32)
+            var = tl.sum(x * x, axis=0) / D
+            scale = tl.math.rsqrt(var + eps)
+            w = tl.load(qw_ptr + d).to(tl.float32) + 1.0
+            xn = x * scale * w
+            pos = tl.load(pos_ptr + row)
+            cosv = tl.load(cos_ptr + pos * stride_cos + d2)
+            sinv = tl.load(sin_ptr + pos * stride_sin + d2)
+            x1r = tl.load(q_ptr + row * stride_q + hh * D + d2).to(tl.float32)
+            x2 = tl.load(q_ptr + row * stride_q + hh * D + d2 + half).to(tl.float32)
+            w1 = tl.load(qw_ptr + d2).to(tl.float32) + 1.0
+            w2 = tl.load(qw_ptr + d2 + half).to(tl.float32) + 1.0
+            n1 = x1r * scale * w1
+            n2 = x2 * scale * w2
+            o1 = n1 * cosv - n2 * sinv
+            o2 = n2 * cosv + n1 * sinv
+            tl.store(qo_ptr + row * stride_qo + hh * D + d2,
+                     o1.to(qo_ptr.dtype.element_ty))
+            tl.store(qo_ptr + row * stride_qo + hh * D + d2 + half,
+                     o2.to(qo_ptr.dtype.element_ty))
+            tl.store(qo_ptr + row * stride_qo + hh * D + d,
+                     xn.to(qo_ptr.dtype.element_ty), mask=d >= RD)
+    elif part == 1:
+        x = tl.load(k_ptr + row * stride_k + d).to(tl.float32)
+        mean = tl.sum(x, axis=0) / D
+        xc = x - mean
+        var = tl.sum(xc * xc, axis=0) / D
+        rstd = tl.math.rsqrt(var + eps)
+        xn = xc * rstd
+        w = tl.load(kw_ptr + d).to(tl.float32)
+        b = tl.load(kb_ptr + d).to(tl.float32)
+        xn = xn * w + b
+        pos = tl.load(pos_ptr + row)
+        cosv = tl.load(cos_ptr + pos * stride_cos + d2)
+        sinv = tl.load(sin_ptr + pos * stride_sin + d2)
+        x1r = tl.load(k_ptr + row * stride_k + d2).to(tl.float32)
+        x2 = tl.load(k_ptr + row * stride_k + d2 + half).to(tl.float32)
+        w1 = tl.load(kw_ptr + d2).to(tl.float32)
+        b1 = tl.load(kb_ptr + d2).to(tl.float32)
+        w2 = tl.load(kw_ptr + d2 + half).to(tl.float32)
+        b2 = tl.load(kb_ptr + d2 + half).to(tl.float32)
+        n1 = (x1r - mean) * rstd * w1 + b1
+        n2 = (x2 - mean) * rstd * w2 + b2
+        o1 = n1 * cosv - n2 * sinv
+        o2 = n2 * cosv + n1 * sinv
+        tl.store(ko_ptr + row * stride_ko + d2, o1.to(ko_ptr.dtype.element_ty))
+        tl.store(ko_ptr + row * stride_ko + d2 + half, o2.to(ko_ptr.dtype.element_ty))
+        tl.store(ko_ptr + row * stride_ko + d, xn.to(ko_ptr.dtype.element_ty),
+                 mask=d >= RD)
+    else:
+        z = tl.load(z_ptr + row * stride_z + d)
+        tl.store(zo_ptr + row * stride_zo + d, z)
+
+
+def fused_indexer_qkz_rw(
+    index_q, index_k, index_z, q_norm_weight, k_norm_weight, k_norm_bias,
+    cos, sin, positions, num_q_heads, head_dim, rotary_dim, eps,
+):
+    """重写版入口：实参对齐模型侧（num_q_heads×head_dim 展开 q 行）。
+
+    cos/sin 为 rotary_emb.cos_sin_cache.chunk(2,-1) 两半（[maxpos, RD/2]）。
+    """
+    nt = index_q.shape[0]
+    qo = torch.empty_like(index_q)
+    ko = torch.empty_like(index_k)
+    zo = torch.empty_like(index_z)
+    _indexer_qkz_rw_kernel[(nt, 3)](
+        index_q, index_k, index_z, qo, ko, zo,
+        q_norm_weight, k_norm_weight, k_norm_bias, cos, sin, positions,
+        index_q.stride(0), index_k.stride(0), index_z.stride(0),
+        qo.stride(0), ko.stride(0), zo.stride(0),
+        cos.stride(0), sin.stride(0),
+        eps,
+        H=num_q_heads, D=head_dim, RD=rotary_dim, num_warps=4,
+    )
+    return qo, ko, zo
