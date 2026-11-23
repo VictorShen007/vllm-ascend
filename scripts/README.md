@@ -1,135 +1,137 @@
-# Step5 NPU 适配脚本集（vllm-ascend）
+# Step5 910B2C 复现脚本集（vllm + vllm-ascend）
 
-本目录存放 Step5 模型在昇腾 910B2C（16 卡）上的**环境组装产物**、启动脚本与 benchmark 压测脚本，
-全部使用本仓相对路径，环境组装零外部路径依赖。
+本目录是 Step5 在 **910B2C ×16（TP4 × PP4）** 上的标准启动与压测脚本，目标是让同事
+拿同一份代码 / 同一个 config 直接复现我们的数字。
 
-- 适用代码：`/workspace/vllm` + `/workspace/vllm-ascend` 双仓（`tzg_full_decode_only` 分支）
-- 适用版本：triton-ascend **3.2.2**（定版，勿用 3.6.0）
-- 验证状态：
-  - 2026-11-16：三模式 × mtp{0,1,3} 九宫格功能测试 18/18 PASS（文本+图片双用例）
-  - **2026-11-17 融合终验**（FUSE-FINAL/F3，exp_dev 逐件移植基线已同步本分支）：
-    eager Prefill bs32/in16K mtp0=15426.33 / mtp3=15119.46（验收线 ≥15K 达标）；
-    FDO mtp3 Decode bs16/in16K/out1K TPS=398.81、ITL p50=108.82ms、
-    Accept mean_len=2.89；FDO prefill bs32=11929.13；
-    eager/FDO 文本+图片精度双用例全 PASS。详报：
-    `ai/team-debug/22_dev_step5/results/full_decode_only/pp4/20261117-024553_fusefinal_summary.md`
-- **环境组装完整指导：`setup/skill.md`**（GBSA 算子安装、验证清单、排坑，首次使用必读）
+- 适用代码：`vllm-ascend` 本仓 + 配套 `vllm`（`dev_0.27.0_step5` 线）。
+- 适用版本：**triton-ascend 3.2.2**（定版；3.6.0 已弃用）。本仓的 3.2.2 捕获修复在
+  `vllm_ascend/patch/platform/patch_step5_triton_capture.py`（3.6 下自动 no-op，
+  回退开关 `VLLM_STEP5_TRITON_CAPTURE_PATCH=0`）。
+- 标准口径：**bs16 / input 16K / output 1K / MTP K=3 / FULL_DECODE_ONLY 图模式**；
+  每轮之间必须重启服务（服务老化明显，单轮噪声 ±1.5 ms）。
+- **基线（2026-11-23 合入 3.2.2 线后的实测）**：
+  prefill **15,177 TPS**（门禁 15,078）、ITL **72/72/74/89 ms**、decode **860 TPS**、
+  accept **2.88**、KV 360,157、`cap_check --n 16` = 15/16。
+  3.6 对照：71/71/73/89 ms、876 TPS、15,095 TPS。
 
-## 目录结构
+## 0. 前置条件
+
+1. **CANN 9.1.0 + Step5 自定义算子 vendor**（仓库 `scripts/setup/` 内有
+   `cann-ops-transformer-step5_910B_linux-x86_64.run` 与 wheel；装到
+   `/usr/local/Ascend/cann-9.1.0/opp/vendors/step5_910B_transformer`）。
+2. **Python venv**：`triton 3.2.0` + `triton-ascend 3.2.2`，并以 editable 方式装好
+   两仓（`pip install -e vllm --no-deps --no-build-isolation` 等）。
+3. **模型权重**（`step5-preview-b-int8`）与 **hf-config**：仓内
+   `scripts/start/hf-config/config.json` 就是标准 config，无需外部路径。
+4. 目录布局（默认假设，可用环境变量覆盖）：
+
+   ```
+   <workdir>/vllm-ascend     本仓
+   <workdir>/vllm            vllm
+   <workdir>/venv            python 环境
+   ```
+
+   机器相关路径覆盖：
+   `STEP5_MODEL`（权重）、`STEP5_VENDOR`/`STEP5_ASCEND_HOME`（CANN）、`STEP5_VENV`、
+   `STEP5_HF_CONFIG`、`STEP5_LOG_DIR`、`STEP5_OUT_DIR`。
+
+## 1. 目录结构
 
 ```
 scripts/
-├── setup/                              # 环境组装产物（随仓保存，直接可用）
-│   ├── skill.md                        # 环境组装 skill（安装步骤/验证清单/排坑）
-│   ├── cann_ops_transformer_custom-1.0.0-py3-none-any.whl   # GBSA Python 包（pip install）
-│   └── cann-ops-transformer-step5_910B_linux-x86_64.run     # GBSA vendor（CANN opp 安装）
-├── start/                              # 启动脚本
-│   ├── hf-config/config.json           # --hf-config-path 模型配置（已入库）
-│   ├── pp4_eager.sh                    # eager 模式（无图）
-│   ├── pp4_piecewise.sh                # PIECEWISE 图模式
-│   └── pp4_full_decode_only.sh         # FULL_DECODE_ONLY 图模式（decode 全图，性能推荐）
-└── benchmark/
-    ├── benchmark_prefill_tps.sh        # Prefill 吞吐压测
-    ├── benchmark_decode_tps.sh         # Decode ITL/TPS 压测
-    ├── step5_benchmark_pd_tps.py       # 压测主体（被上面两个脚本调用）
-    └── step5_flops_calculator.py       # FLOPS/MFU 计算（py 依赖）
+  step5_env.sh                 公共默认值（所有脚本 source 它，勿直接执行）
+  start/
+    serve_step5_mtp3.sh        ★ 标准起服（MODE=graph|eager|piecewise；TP/PP/MTP/env 可覆盖）
+    start_only.sh              只起服 + 等 health（自己控请求）
+    start_gate.sh              起服 + 只跑 prefill 门禁（快速判回归）
+    hf-config/config.json      标准 hf-config
+  benchmark/
+    clean_round.sh             ★ 干净停服 + 标准全量轮（起服→n=16→prefill+decode bs16）
+    round_runner.sh            全量轮本体（被 clean_round 调用）
+    bench_baseline_mtp3.sh     prefill + decode 全量（warmup + 3 轮 + accept 交叉校验）
+    benchmark_decode_tps.sh    decode-only（A/B 用，~10 min）
+    bench_prefill_gate.sh      纯 prefill 门禁（bs16/bs32）
+    step5_benchmark_pd_tps.py  压测 harness（流式 + return_token_ids 精确计数）
+    step5_flops_calculator.py  MFU 计算器
+  accuracy/
+    cap_check.py               16 并发首都问答（服务是否真活 + 粗精度）
+    decode_output_check_pb.py  16 用例 decode 输出检查
+    dump_greedy_outputs.py     逐条贪心输出落盘（16 条）
+    compare_greedy_outputs.py  两次 dump 逐条对比
+  setup/                       CANN 自定义算子安装包、skill.md
 ```
 
-## 环境组装（首次使用，按 setup/skill.md 执行）
+## 2. 快速开始
 
 ```bash
-# ① GBSA Python 包（pip 装仓内 wheel）
-python3 -m pip install scripts/setup/cann_ops_transformer_custom-1.0.0-py3-none-any.whl
+# (1) 标准全量轮（停服→起服→n=16→prefill bs16 + decode bs16，约 20 分钟）
+bash scripts/benchmark/clean_round.sh t1
+#   起服日志 logs/serve_t1_<HHMM>.log；压测日志 logs/bench_t1.log；结果 benchmark_result_pd/
 
-# ② GBSA vendor（.run 免编译安装，~秒级；CANN 版本不同时按实际 /usr/local/Ascend/ 调整）
-bash scripts/setup/cann-ops-transformer-step5_910B_linux-x86_64.run \
-  --quiet --install-path=/usr/local/Ascend/cann-9.1.0/opp --force
+# (2) 只起服（调试自己发请求）
+bash scripts/start/start_only.sh dev
 
-# ③ 验证清单（import/架构注册/GBSA/真机冒烟）见 setup/skill.md §3
+# (3) 起服 + prefill 门禁（~8 分钟，判改动是否破坏 prefill）
+bash scripts/start/start_gate.sh gate1
+
+# (4) decode-only A/B（~10 分钟）
+STEP5_BENCH_ITERS=3 bash scripts/benchmark/benchmark_decode_tps.sh 16 16384 1024
+
+# (5) 精度
+python3 scripts/accuracy/cap_check.py --port 8000 --n 16 --tokens 32
+python3 scripts/accuracy/dump_greedy_outputs.py --out /tmp/a.json
+python3 scripts/accuracy/dump_greedy_outputs.py --out /tmp/b.json
+python3 scripts/accuracy/compare_greedy_outputs.py /tmp/a.json /tmp/b.json
 ```
 
-vllm/vllm-ascend 本体**无需 pip 安装**（PYTHONPATH 前缀注入模型）。
+> 注意：本栈 greedy 的**逐字输出跨运行不可复现**（MTP 投机路径放大数值差），同一服务连跑
+> 两次也会不同。精度判定用 `cap_check` 通过率 + accept，不要用逐字 diff 下结论。
 
-## 环境适配（脚本顶部适配区，环境变量覆盖即可，无需改脚本）
+## 3. 口径与阈值
 
-| 变量 | 默认值 | 说明 |
-|---|---|---|
-| `MODEL_PATH` | `/mnt/hw910test-jfs/models/step5-preview-b-int8` | 模型权重路径（compressed-tensors W8A8 int8） |
-| `LOG_DIR` | `/tmp/step5_logs` | 服务日志输出目录 |
-| `HF_CONFIG_DIR` | 仓内 `scripts/start/hf-config/` | 模型 hf-config（config.json 已入库；兼容旧布局可设 `STEP5_ROOT`，则用 `$STEP5_ROOT/docs/start`） |
+- prefill：`--output-len 1`，input 16384；先 warmup 1 轮，再测 3 轮取后 2 轮。
+- decode：input 16384 / output 1024；先 warmup 1 轮，再测 3 轮取后 2 轮；ITL 是客户端
+  观测的 chunk 间隔（MTP 下一个 chunk 可含多个 token）。
+- prefill 门禁线：**bs16 ≥ 15,078 TPS**；变化 < −2% 视为回归（±1.5% 属噪声）。
+- accept 用服务日志 `SpecDecoding metrics` 做交叉校验（`bench_baseline_mtp3.sh` 自动算）。
+- 只测 bs16（bs32 已结案，用户 2026-11-19 决定）。
 
-依赖前提：
-1. `/workspace/vllm`、`/workspace/vllm-ascend` 双仓在位（脚本内 PYTHONPATH 固定指向此处，如仓库路径不同请改脚本对应行）
-2. GBSA 算子两件套已装（Python wheel + vendor，见上；`ASCEND_CUSTOM_OPP_PATH` 脚本已内置）
-3. `VLLM_VERSION=0.27.0`（脚本已内置；dev 源码必须手动设，否则版本分派错签名 boot 崩，详见 setup/skill.md 排坑 #1）
-4. triton-ascend 3.2.2 已安装
+## 4. 默认开关与实测负结果
 
-## 启动服务
+**默认开**：vllm `apply_step5_rms_norm` 融合、gluon import 探测、CSA flush 屏障、
+reject_sample OOB/MTP=1 修复、CSA prefill 两件（prefill 门禁的唯一来源）、rope 行分块、
+我们自己的 S1–S8 移植（默认值在代码里，起服脚本不需要额外 env）。
 
-```bash
-# eager 模式
-bash scripts/start/pp4_eager.sh
+**默认关（本栈实测负收益，代码保留）**：
 
-# 图模式（推荐 FULL_DECODE_ONLY：decode 阶段整图回放，性能最优）
-bash scripts/start/pp4_full_decode_only.sh
-bash scripts/start/pp4_piecewise.sh
+| 开关 | 结果 |
+|---|---|
+| `VLLM_ASCEND_MM_ALL_REDUCE_FUSION=1`（o_proj MM+AR） | prefill −2.2%、ITL +2 ms、accept −0.14；其配套 DSA 尾部置零仅在该 env 开时执行 |
+| `VLLM_STEP5_INDEXER_FUSED_RW=1`（indexer norm+rope 重写） | decode 中性、prefill −4.3%（grid 随 token 数放大） |
+| `VLLM_STEP5_IDX_V2=1` | 上游默认关；且缺我们的 dead-tile/seg-aligned 优化，勿开 |
 
-# 开 MTP 投机推理（0=关 / 1=K1 / 3=K3）
-MTP=3 bash scripts/start/pp4_full_decode_only.sh
+## 5. 已知坑（务必遵守）
 
-# 可覆盖参数
-PORT=8000 GMU=0.95 MBT=16384 MAXLEN=131072 MTP=3 bash scripts/start/pp4_full_decode_only.sh
-```
+- **轮与轮之间必须重启服务**；停服用进程组杀（`clean_round.sh` 已处理），否则会触发
+  vLLM worker respawn 风暴。
+- **起服前等 HCCL 端口（60000-60009）释放**：残留会让 prefill 崩在 GBSA metadata AICPU
+  （假“代码崩溃”）。`clean_round.sh` 会等。
+- **health 200 不代表服务可用**：图捕获失败/首个请求挂死时 health 仍可能 200。
+  判定要用真实请求（`cap_check.py --n 2 --tokens 32`）。
+- **切换 triton 版本/大改代码后清 `~/.triton/cache`**（起服脚本默认会清；
+  `STEP5_KEEP_TRITON_CACHE=1` 可保留）。kill -9 打断 capture 也会污染 cache。
+- **图捕获期间（health 200 之前）不要改源码或 `.pp_partition`**。
+- **PP 分区走文件通道**：`VLLM_*` env 不保证到达 worker；起服脚本写
+  `<repo>/.pp_partition`（默认 `26,24,23,19`，空文件 = 上游均分），
+  用 `STEP5_PP_PARTITION=` 回退。
+- **确认 worker 是否收到某个 env**：用起服日志里的哨兵
+  `[STEP5_INDEXER] fused_rw=...`、`[STEP5_MMAR] ... enabled`、`[TRITON_CAPTURE_UPPICK] ...`；
+  `setproctitle` 会让 `/proc/<pid>/environ` 不可读，别用 /proc 判断。
+- 32 并发短 prompt 的崩溃（PP intermediate copy）已由上游 `799ed2d` 修复（MTP scratch
+  按 `1+K` 扩容），本仓已含等价实现。
 
-- 服务就绪标志：日志出现 `Application startup complete` / `HTTP server started`
-- 停止服务：`pkill -f "vllm serve"; pkill -f "VLLM::"`（脚本重跑时也会自动清理）
-- 日志：`$LOG_DIR/step5_pp4tp4_<mode>_ws_mtp<N>_<时间戳>.log`
+## 6. 历史参考
 
-## 功能验证用例（启动后）
-
-```bash
-# 文本用例
-curl -s http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/json' \
-  -d '{"model":"step5-preview-b","messages":[{"role":"user","content":"请介绍下自己"}],"max_tokens":256,"temperature":0}'
-
-# 图片用例（判据：正确读出图中时间戳与"S1主控室"标识，无乱码）
-curl -s http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/json' \
-  -d @<图片请求json>   # 图片请求体: OpenAI chat 格式,content 为 image_url(base64 或本地路径)
-```
-
-## Benchmark 压测
-
-服务启动后执行（脚本自动探测自身目录，结果落 `scripts/benchmark/` 下）：
-
-```bash
-# Prefill 吞吐（output-len=1 纯 prefill；默认 bs=1,2,4,8,16,32 / in16K）
-bash scripts/benchmark/benchmark_prefill_tps.sh "16" 16384
-
-# Decode ITL/TPS（定版口径 bs16 / in16K / out1K）
-bash scripts/benchmark/benchmark_decode_tps.sh 16 16384 1024
-
-# Prefill 带 1K 输出口径（decode 口径脚本传 bs=32，同时产出 Prefill TPS + Decode TPS）
-bash scripts/benchmark/benchmark_decode_tps.sh 32 16384 1024
-```
-
-- Prefill 性能对比须区分 boot 模式：eager boot（纯 eager prefill，15426/15119 @bs32）
-  与 FDO boot（图运行时环境 prefill，11929 @bs32）口径不同，不可互比
-
-- Decode 关键指标：ITL avg / p50(Median) / p90 / p99、Decode TPS(E2E Window)、Prefill TPS(混合期)
-- Prefill 关键指标：Prefill TPS、时延、MFU
-- 结果文件：`benchmark/result/result.json`、`benchmark/benchmark_result/result.json` 及 tee 日志
-
-## 已知注意事项
-
-1. **KV 容量约束**：KV 由显存自动推导（启动脚本均未设 `--num-kv-cache`）。
-   FDO 图模式实测 **655,317 tokens**（9.87 GiB，boot 日志 `GPU KV cache size` 行）；
-   eager 模式容量以 boot 日志为准。`bs × (input_len + output_len)` 超出可用 KV 时
-   vLLM 自动分波/抢占，报告为聚合吞吐口径（如 bs32×16K/out1K 需 557,056 tokens，
-   FDO 实测容量下可单波容纳）
-2. **图模式脚本不可用于 eager**：`CAPTURE_RELAXED`/`PATCH_TRITON_CAPTURE` 等图模式配方仅后两个脚本携带；eager 脚本为纯净 eager 配置
-3. **融合核开关固定为 0**（INDEXER/QK_NORM_ROPE/SWIGLU_BLOCK_M）：3.2.2 定版口径全部走非融合路径，勿随意打开（历史上有乱码/崩溃前科，详见 vllm-ascend 内注释）
-4. **max-num-batched-tokens=16384**：Prefill 分块粒度，与 benchmark 脚本内 `MAX_NUM_BATCHED_TOKENS` 保持一致
-5. benchmark 脚本内的 `NUM_KV_CACHE` 为 KV 守卫用的容量估计（Ascend 无 /server_info
-   端点）：`benchmark_prefill_tps.sh` 硬编码 1595511、`benchmark_decode_tps.sh` 硬编码
-   316738（**过时**——FDO 实测 655317，bs32/in16K/out1K 会被该守卫误跳过）。换机或
-   报 KV 守卫错误时，按启动日志 `GPU KV cache size` 实测值修正对应脚本
+- 团队 3.2.2 线的融合终验（2026-11-17）：eager prefill bs32 mtp0=15,426 / mtp3=15,119；
+  FDO mtp3 decode ITL p50=108.8 ms。那是他们启动配置的口径，与本目录的标准脚本不同，
+  数字不可直接对比。

@@ -103,7 +103,12 @@ from vllm_ascend.models.step5.dsa_attention import (
 )
 
 from vllm_ascend.models.step5.fused_add_rms_norm import fused_add_rms_norm_cast
+from vllm_ascend.models.step5.fused_head_gate import (
+    step5_head_gate,
+    step5_head_gate_enabled,
+)
 from vllm_ascend.models.step5.fused_qknorm_rope import (
+    fused_indexer_qkz_norm_rope,
     fused_indexer_qkz_rw,
     fused_qknorm_rope,
 )
@@ -111,6 +116,36 @@ from vllm_ascend.models.step5.summary_cache import AscendStep5SparseSummaryCache
 from vllm_ascend.quantization.configs.fp8_config import AscendFp8Config, Step5Fp8BlockConfig
 
 logger = init_logger(__name__)
+
+# S7-2（从 60ms 树移植，2026-11-19）：router fp32。
+# 融合的 post-attention norm 内核直接多写一份「先舍入 bf16、再还原 fp32」的
+# norm 输出给 MoE gate，省掉 gate 内部的 bf16->fp32 Cast（每层每步一次）。
+# 默认 0 = 上游行为（gate 自己 cast）。
+_STEP5_ROUTER_FP32 = os.environ.get("VLLM_STEP5_ROUTER_FP32", "1") == "1"
+
+# S7-3（从 60ms 树移植，2026-11-19）：head-wise attention gate 融合
+# （sigmoid + broadcast mul → 1 个 Triton launch，逐位一致）。默认 0 = 上游写法。
+_STEP5_FUSED_HEAD_GATE = (
+    os.environ.get("VLLM_STEP5_FUSED_HEAD_GATE", "1") == "1"
+    and step5_head_gate_enabled()
+)
+
+# S5-indexer（2026-11-23 合入 3.2.2 线）：indexer norm+rope 重写内核
+# fused_indexer_qkz_rw（常规 load/store 形态）。上游报 decode ITL -3.3%，
+# 但**本栈实测 decode 中性、prefill 负**：该内核 grid = (tokens, 3)，
+# prefill 16K token 时是 49k 个 program，而原实现按行 tile 只发 48 个。
+# 实测 bs16 prefill 15,19x → 14,533（-4.3%）。按“实测负收益默认关”原则：
+# 默认 0 = 原 make_block_ptr 实现；=1 可重新评估。
+_STEP5_INDEXER_FUSED_RW = os.environ.get("VLLM_STEP5_INDEXER_FUSED_RW", "0") == "1"
+
+# 哨兵输出（坑20：模块级 init_logger 的 INFO 在 worker 会丢）：确认开关确实
+# 到达 worker 进程（VLLM_* env 在个别 spawn 路径上会被过滤，见 S8 的教训）。
+print(
+    f"[STEP5_INDEXER] fused_rw={int(_STEP5_INDEXER_FUSED_RW)} pid={os.getpid()}",
+    file=__import__("sys").stderr,
+    flush=True,
+)
+
 
 def _kv_cache_torch_dtype(cache_config, vllm_config) -> torch.dtype:
     cache_dtype = cache_config.cache_dtype if cache_config is not None else "auto"
@@ -363,6 +398,21 @@ class AscendStep5DSAAttention(nn.Module, AttentionLayerBase):
             and indexer_rope_dim > 0
             and indexer_rope_dim < proxy_dim
         )
+        if self.use_fused_indexer_norm_rope:
+            # Fallback (VLLM_STEP5_INDEXER_FUSED_RW=0) needs the cached cos/sin
+            # and the per-head geometry.
+            self._indexer_rotary_dim = indexer_rope_dim
+            self._indexer_num_q_heads = int(
+                sparse_config.sparse_indexer_num_heads
+            ) // int(sparse_config.index_tp_size)
+            self._indexer_num_k_heads = int(
+                sparse_config.sparse_indexer_num_k_heads
+            )
+            self._indexer_zero_centered = zero_centered
+            indexer_rotary_cache = self.sparse_indexer_rotary_emb.cos_sin_cache
+            self._indexer_rope_cos, self._indexer_rope_sin = (
+                indexer_rotary_cache.chunk(2, dim=-1)
+            )
 
         # --- vLLM attention-layer plumbing (minimax_m3 pattern) ---------------
         self.layer_name = f"{prefix}.attn"
@@ -509,12 +559,10 @@ class AscendStep5DSAAttention(nn.Module, AttentionLayerBase):
         num_index_k_heads = int(index_k.shape[-1]) // proxy_dim
         heads_per_group = num_index_q_heads // self.num_kv_heads
 
-        if self.use_fused_indexer_norm_rope:
+        if self.use_fused_indexer_norm_rope and _STEP5_INDEXER_FUSED_RW:
             # [23_decode_opt_sync 实验4A 2026-11-17] 重写版（常规 load/store 形态，
             # 规避 block_ptr 误编译死锁）：poke-3 对拍 q/k<=9.5e-07/z 逐位一致。
             # ITL p50 101.43→98.08/98.50（-3.3%），TPS/Accept 带内，精度 4/4 PASS。
-            # [2026-11-18 合并] VLLM_STEP5_INDEXER_FUSED_RW 门已并入本门控（默认开）；
-            # 原 make_block_ptr 融合版在该栈设备级死锁，分支已删除勿再启用。
             _rw_cache = self.sparse_indexer_rotary_emb.cos_sin_cache
             _rw_cos, _rw_sin = _rw_cache.chunk(2, dim=-1)
             index_q, index_k, index_z = fused_indexer_qkz_rw(
@@ -531,6 +579,35 @@ class AscendStep5DSAAttention(nn.Module, AttentionLayerBase):
                 head_dim=proxy_dim,
                 rotary_dim=int(self.sparse_indexer_rotary_emb.rotary_dim),
                 eps=self.sparse_indexer_q_norm.variance_epsilon,
+            )
+            index_q = index_q.reshape(
+                num_tokens, self.num_kv_heads, heads_per_group, proxy_dim
+            )
+            index_k = index_k.reshape(num_tokens, num_index_k_heads, proxy_dim)
+            index_z = index_z.reshape(num_tokens, num_index_k_heads, proxy_dim)
+        elif self.use_fused_indexer_norm_rope:
+            # VLLM_STEP5_INDEXER_FUSED_RW=0：我们此前验证过的融合实现（含
+            # clamp/guard/event barrier 的 make_block_ptr 形态）。
+            index_q, index_k, index_z = fused_indexer_qkz_norm_rope(
+                index_q,
+                index_k,
+                index_z,
+                self.sparse_indexer_q_norm.weight,
+                self.sparse_indexer_k_norm.weight,
+                self._indexer_rope_cos,
+                self._indexer_rope_sin,
+                positions,
+                q_norm_bias=None,
+                k_norm_bias=self.sparse_indexer_k_norm.bias,
+                head_dim=proxy_dim,
+                num_q_heads=num_index_q_heads,
+                num_k_heads=num_index_k_heads,
+                rotary_dim=self._indexer_rotary_dim,
+                eps=self.sparse_indexer_q_norm.variance_epsilon,
+                q_norm_weight_bias=1.0 if self._indexer_zero_centered else 0.0,
+                k_norm_weight_bias=0.0,
+                subtract_mean_q=False,
+                subtract_mean_k=True,
             )
             index_q = index_q.reshape(
                 num_tokens, self.num_kv_heads, heads_per_group, proxy_dim
@@ -854,6 +931,7 @@ class AscendStep5FusedMoEBlock(Step5MoE):
         self,
         hidden_states: torch.Tensor,
         input_is_sequence_parallel: bool = False,
+        router_fp32: torch.Tensor | None = None,
     ) -> torch.Tensor:
         hidden_dim = hidden_states.shape[-1]
         hidden_states = hidden_states.view(-1, hidden_dim)
@@ -870,7 +948,11 @@ class AscendStep5FusedMoEBlock(Step5MoE):
             return self.experts(
                 hidden_states=hidden_states, router_logits=hidden_states
             )
-        router_logits, _ = self.gate(hidden_states)
+        # S7-2：``router_fp32`` 是融合 norm 内核已经产出（且与 Cast 逐位一致）的
+        # fp32 副本，gate 里的 ``.to(float32)`` 对它是 no-op；否则回退 hidden_states。
+        router_logits, _ = self.gate(
+            router_fp32 if router_fp32 is not None else hidden_states
+        )
         # Single complete tensor: AscendMoERunner sums the shared expert
         # output internally and applies the required TP reductions.
         return self.experts(hidden_states=hidden_states, router_logits=router_logits)
@@ -977,13 +1059,24 @@ class AscendStep5Attention(Step5Attention):
             )
 
         if self.use_head_wise_attn_gate:
-            output = (
-                attn_output.view(
-                    *attn_output.shape[:-1], self.num_heads, self.head_dim
+            if (
+                _STEP5_FUSED_HEAD_GATE
+                and attn_output.dim() == 2
+                and extra_dims.dim() == 2
+                and attn_output.is_contiguous()
+                and extra_dims.is_contiguous()
+                and attn_output.shape[-1]
+                == extra_dims.shape[-1] * self.head_dim
+            ):
+                attn_output = step5_head_gate(attn_output, extra_dims)
+            else:
+                output = (
+                    attn_output.view(
+                        *attn_output.shape[:-1], self.num_heads, self.head_dim
+                    )
+                    * extra_dims.unsqueeze(-1).sigmoid()
                 )
-                * extra_dims.unsqueeze(-1).sigmoid()
-            )
-            attn_output = output.view(*attn_output.shape)
+                attn_output = output.view(*attn_output.shape)
         if reduce_scatter_output:
             # Sequence-parallel o_proj: pad rows to a TP multiple before the
             # reduce-scatter (same contract as the DSA layer above).
@@ -1166,6 +1259,7 @@ class AscendStep5DecoderLayer(Step5DecoderLayer):
         input_is_sequence_parallel: bool = False,
         residual: torch.Tensor | None = None,
         orig_num_tokens: int | None = None,
+        router_fp32: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if not self.use_moe or not isinstance(self.moe, AscendStep5FusedMoEBlock):
             return super()._forward_ffn(
@@ -1180,7 +1274,9 @@ class AscendStep5DecoderLayer(Step5DecoderLayer):
         # all-reduce may be applied here (reducing the sum would count the
         # routed contribution once per TP rank, measured 8x).
         ffn_output = self.moe(
-            hidden_states, input_is_sequence_parallel=input_is_sequence_parallel
+            hidden_states,
+            input_is_sequence_parallel=input_is_sequence_parallel,
+            router_fp32=router_fp32,
         )
         # On Ascend the MoE comm impls (MC2 / AllGather / All2All) fuse the
         # EP/TP reduction into the token combine, so the routed output is
@@ -1211,12 +1307,13 @@ class AscendStep5DecoderLayer(Step5DecoderLayer):
         hidden_states: torch.Tensor,
         residual: torch.Tensor,
         reduce_scatter_output: bool = False,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         """self_attn + fused post-attention residual-add/RMSNorm/cast.
 
         Takes the normed hidden states (param-op dtype) and the running
         residual (residual dtype), returns the post-attention normed hidden
-        states and the updated residual.
+        states and the updated residual, plus (when ``VLLM_STEP5_ROUTER_FP32``
+        is on) an fp32 copy of the rounded norm output for the MoE router.
 
         With ``reduce_scatter_output`` the attention output stays un-reduced
         and is sequence-parallel chunked instead (o_proj reduce-scatter);
@@ -1229,7 +1326,35 @@ class AscendStep5DecoderLayer(Step5DecoderLayer):
         )
         if reduce_scatter_output and residual.shape[0] != hidden_states.shape[0]:
             residual = sequence_parallel_chunk(residual)
-        return fused_add_rms_norm_cast(
+        # S7-2：只在 MoE 层、非 internal-router、非 sequence-parallel 时启用
+        # （SP 下 gate 消费的是 token 分片，norm 输出的整段副本对不上）。
+        want_router_fp32 = (
+            _STEP5_ROUTER_FP32
+            and getattr(self, "use_moe", False)
+            and isinstance(getattr(self, "moe", None), AscendStep5FusedMoEBlock)
+            and not getattr(
+                getattr(self.moe, "experts", None), "is_internal_router", False
+            )
+            and not getattr(
+                getattr(getattr(self.moe, "experts", None), "moe_config", None),
+                "is_sequence_parallel",
+                False,
+            )
+        )
+        if want_router_fp32:
+            normed, residual_out, router_fp32 = fused_add_rms_norm_cast(
+                hidden_states,
+                residual,
+                self.post_attention_layernorm.weight,
+                self.post_attention_layernorm.variance_epsilon,
+                zero_centered=getattr(
+                    self.post_attention_layernorm, "zero_centered", False
+                ),
+                fp32_residual=self.fp32_residual_connection,
+                fp32_out=True,
+            )
+            return normed, residual_out, router_fp32
+        normed, residual_out = fused_add_rms_norm_cast(
             hidden_states,
             residual,
             self.post_attention_layernorm.weight,
@@ -1239,6 +1364,7 @@ class AscendStep5DecoderLayer(Step5DecoderLayer):
             ),
             fp32_residual=self.fp32_residual_connection,
         )
+        return normed, residual_out, None
 
     def forward(
         self, positions: torch.Tensor, hidden_states: torch.Tensor
@@ -1267,14 +1393,16 @@ class AscendStep5DecoderLayer(Step5DecoderLayer):
                 hidden_states = tensor_model_parallel_all_gather(hidden_states, dim=0)
                 hidden_states = hidden_states[:full_num_tokens]
             hidden_states = self._cast_for_param_op(hidden_states)
-            hidden_states, residual = self.forward_attention(
+            hidden_states, residual, router_fp32 = self.forward_attention(
                 positions,
                 hidden_states,
                 residual,
                 reduce_scatter_output=True,
             )
             ffn_output = self._forward_ffn(
-                hidden_states, input_is_sequence_parallel=True
+                hidden_states,
+                input_is_sequence_parallel=True,
+                router_fp32=router_fp32,
             )
             ffn_output = self._cast_for_residual(ffn_output)
             return ffn_output + residual
@@ -1282,11 +1410,11 @@ class AscendStep5DecoderLayer(Step5DecoderLayer):
         hidden_states = self.input_layernorm(hidden_states)
         hidden_states = self._cast_for_param_op(hidden_states)
 
-        hidden_states, residual = self.forward_attention(
+        hidden_states, residual, router_fp32 = self.forward_attention(
             positions, hidden_states, residual
         )
 
-        ffn_output = self._forward_ffn(hidden_states)
+        ffn_output = self._forward_ffn(hidden_states, router_fp32=router_fp32)
         ffn_output = self._cast_for_residual(ffn_output)
         return ffn_output + residual
 
@@ -1417,11 +1545,13 @@ class AscendStep5Model(Step5Model):
                         # 18-vs-3-row broadcast (silently wrong values).
                         residual = tensor_model_parallel_all_gather(residual, dim=0)
                         residual = residual[:full_num_tokens]
-            hidden_states, residual = layer.forward_attention(
+            hidden_states, residual, router_fp32 = layer.forward_attention(
                 positions, hidden_states, residual, reduce_scatter_output=use_sp
             )
             ffn_output = layer._forward_ffn(
-                hidden_states, input_is_sequence_parallel=use_sp
+                hidden_states,
+                input_is_sequence_parallel=use_sp,
+                router_fp32=router_fp32,
             )
             ffn_is_shard = use_sp
         hidden_states = self._cast_for_residual(ffn_output) + residual

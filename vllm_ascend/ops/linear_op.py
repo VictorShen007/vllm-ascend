@@ -35,6 +35,8 @@ Row parallel op follows a similar approach - inherit from RowColumnParallelOp an
 get_row_parallel_op.
 """
 
+import os
+import sys
 from functools import lru_cache
 from types import SimpleNamespace
 
@@ -475,6 +477,9 @@ def _is_mtp_layer(prefix: str) -> bool:
     return layer_idx >= len(layer_types)
 
 
+_MMAR_SENTINEL_PRINTED = False
+
+
 def _get_row_parallel_op(
     prefix, layer
 ) -> MLPRowParallelOp | OProjRowParallelOp | DSV4OProjRowParallelOp | MMARRowParallelOp | None:
@@ -485,6 +490,15 @@ def _get_row_parallel_op(
     if "o_proj" in prefix and oproj_tp_enable():
         return OProjRowParallelOp(layer)
     if envs.VLLM_ASCEND_MM_ALL_REDUCE_FUSION and not _is_mtp_layer(prefix):
+        global _MMAR_SENTINEL_PRINTED
+        if not _MMAR_SENTINEL_PRINTED:
+            _MMAR_SENTINEL_PRINTED = True
+            # 坑20：worker 的模块级 logger INFO 会丢；一行 stderr 哨兵确认 env 到达。
+            print(
+                f"[STEP5_MMAR] row-parallel MM+AR fusion enabled pid={os.getpid()}",
+                file=sys.stderr,
+                flush=True,
+            )
         return MMARRowParallelOp(layer)
     return None
 

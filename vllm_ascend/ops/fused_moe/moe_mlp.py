@@ -108,6 +108,26 @@ def _prepare_dequant_swiglu_weight_scale(
     return weight_scale
 
 
+# S7-6（从 60ms 树移植，2026-11-19）：expert weight scale 的 cast 缓存。
+# 专家权重 scale 是静态模型权重，但 decode 每步每层都会重新
+# ``_cached_scale_cast(w1_scale[0], w2_scale[0].dtype)``（[num_experts, 2*inter] ≈ 0.54MB/层/步，
+# prof_1107 实测 7.3us × 23.7 calls = 0.17ms/step/stage）。按 (id, dtype) 记忆化，
+# 缓存持有源张量引用以避免 id 复用。bit-exact。
+_SCALE_CAST_CACHE: dict[tuple[int, torch.dtype], tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def _cached_scale_cast(t: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    if t.dtype == dtype:
+        return t
+    key = (id(t), dtype)
+    entry = _SCALE_CAST_CACHE.get(key)
+    if entry is not None and entry[0] is t:
+        return entry[1]
+    out = t.to(dtype)
+    _SCALE_CAST_CACHE[key] = (t, out)
+    return out
+
+
 def _prepare_swigluoai_grouped_matmul_scales(
     weight_scale: list[torch.Tensor] | torch.Tensor, output_dtype: torch.dtype
 ) -> list[torch.Tensor]:
@@ -303,7 +323,7 @@ def quant_apply_mlp(
             gmm1_kwargs = {
                 "x": [hidden_states],
                 "weight": w1 if isinstance(w1, list) else [w1],
-                "scale": [w1_scale[0].to(w2_scale[0].dtype)] if isinstance(w1_scale, list) else [w1_scale],
+                "scale": [_cached_scale_cast(w1_scale[0], w2_scale[0].dtype)] if isinstance(w1_scale, list) else [w1_scale],
                 "bias": None,
                 "per_token_scale": [pertoken_scale],
                 "split_item": 2,
@@ -531,7 +551,7 @@ def quant_apply_mlp(
             elif is_swigluoai_uninterleave:
                 scale = _prepare_swigluoai_grouped_matmul_scales(w1_scale, _output_dtype)
             else:
-                scale = [w1_scale[0].to(w2_scale[0].dtype)] if isinstance(w1_scale, list) else [w1_scale]
+                scale = [_cached_scale_cast(w1_scale[0], w2_scale[0].dtype)] if isinstance(w1_scale, list) else [w1_scale]
             gmm1_kwargs = {
                 "x": [hidden_states],
                 "weight": w1 if isinstance(w1, list) else [w1],

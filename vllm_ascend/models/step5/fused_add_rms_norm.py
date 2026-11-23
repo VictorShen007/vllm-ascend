@@ -33,10 +33,13 @@ def _fused_add_rms_norm_cast_kernel(
     out_row_stride,
     residual_out_ptr,
     residual_out_row_stride,
+    out_fp32_ptr,
+    out_fp32_row_stride,
     weight_ptr,
     eps,
     total_rows,
     hidden_size,
+    WRITE_FP32: tl.constexpr,
     ZERO_CENTERED: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
@@ -79,6 +82,15 @@ def _fused_add_rms_norm_cast_kernel(
         out = summed_f32 * rstd[:, None] * weight[None, :]
         out_offset = offset_row[:, None] * out_row_stride + offset_d[None, :]
         tl.store(out_ptr + out_offset, out, mask=mask)
+        if WRITE_FP32:
+            # S7-2（从 60ms 树移植）：router 消费的是「先舍入到 bf16、再还原成
+            # fp32」的 norm 输出，与上游单独 bf16->fp32 Cast 内核逐位一致，
+            # 因此这里必须先 to(out dtype) 再 to(float32)。
+            out_rounded = out.to(out_ptr.dtype.element_ty).to(tl.float32)
+            out_fp32_offset = (
+                offset_row[:, None] * out_fp32_row_stride + offset_d[None, :]
+            )
+            tl.store(out_fp32_ptr + out_fp32_offset, out_rounded, mask=mask)
 
 
 def _fused_add_rms_norm_cast_eager(
@@ -88,14 +100,18 @@ def _fused_add_rms_norm_cast_eager(
     variance_epsilon: float,
     zero_centered: bool,
     fp32_residual: bool,
-) -> tuple[torch.Tensor, torch.Tensor]:
+    fp32_out: bool = False,
+) -> tuple[torch.Tensor, ...]:
     residual_out = x.float() + residual if fp32_residual else x + residual
     compute = residual_out.float()
     variance = compute.pow(2).mean(dim=-1, keepdim=True)
     compute = compute * torch.rsqrt(variance + variance_epsilon)
     scale = weight.float() + 1.0 if zero_centered else weight.float()
     out_dtype = torch.bfloat16 if fp32_residual else x.dtype
-    return (compute * scale).to(out_dtype), residual_out
+    out = (compute * scale).to(out_dtype)
+    if fp32_out:
+        return out, residual_out, out.float()
+    return out, residual_out
 
 
 def fused_add_rms_norm_cast(
@@ -105,11 +121,23 @@ def fused_add_rms_norm_cast(
     variance_epsilon: float,
     zero_centered: bool = False,
     fp32_residual: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return (normed hidden states in param-op dtype, updated residual)."""
+    fp32_out: bool = False,
+) -> tuple[torch.Tensor, ...]:
+    """Return (normed hidden states in param-op dtype, updated residual).
+
+    With ``fp32_out`` a third element is returned: an fp32 copy of the
+    *rounded* norm output, so the MoE router can skip its own fp32 cast
+    (``VLLM_STEP5_ROUTER_FP32``).
+    """
     if not HAS_TRITON or x.device.type != "npu":
         return _fused_add_rms_norm_cast_eager(
-            x, residual, weight, variance_epsilon, zero_centered, fp32_residual
+            x,
+            residual,
+            weight,
+            variance_epsilon,
+            zero_centered,
+            fp32_residual,
+            fp32_out,
         )
 
     hidden_size = x.shape[-1]
@@ -122,7 +150,14 @@ def fused_add_rms_norm_cast(
     residual_dtype = torch.float32 if fp32_residual else x.dtype
     out = torch.empty_like(x_2d, dtype=out_dtype)
     residual_out = torch.empty_like(x_2d, dtype=residual_dtype)
+    out_fp32 = torch.empty_like(x_2d, dtype=torch.float32) if fp32_out else out
     if total_rows == 0:
+        if fp32_out:
+            return (
+                out.view(x.shape),
+                residual_out.view(x.shape),
+                out_fp32.view(x.shape),
+            )
         return out.view(x.shape), residual_out.view(x.shape)
 
     num_vectorcore = get_vectorcore_num()
@@ -143,12 +178,17 @@ def fused_add_rms_norm_cast(
         out.stride(0),
         residual_out,
         residual_out.stride(0),
+        out_fp32,
+        out_fp32.stride(0),
         weight,
         variance_epsilon,
         total_rows,
         hidden_size,
+        WRITE_FP32=fp32_out,
         ZERO_CENTERED=zero_centered,
         BLOCK_M=block_m,
         BLOCK_N=block_n,
     )
+    if fp32_out:
+        return out.view(x.shape), residual_out.view(x.shape), out_fp32.view(x.shape)
     return out.view(x.shape), residual_out.view(x.shape)

@@ -43,46 +43,46 @@ import vllm_ascend.patch.platform.patch_dyntra_lb_core  # noqa
 import vllm_ascend.patch.platform.patch_kv_cache_coordinator  # noqa
 import vllm_ascend.patch.platform.patch_speculative_config  # noqa
 
+# S7-4 dense int8（从 60ms 树移植，2026-11-19）：VLLM_STEP5_DENSE_INT8=1/2/3 分级；
+# 默认 0 = 完全关闭（模块内 _LEVEL<=0 直接返回，不做任何 patch）。
+import vllm_ascend.patch.platform.patch_step5_dense_int8  # noqa
+
+# S10 诊断工具（默认关：只有 VLLM_STEP5_HOST_TIMING=1 / VLLM_STEP5_FAULTHANDLER=1 才生效）
+import vllm_ascend.patch.platform.patch_step5_faulthandler  # noqa
+import vllm_ascend.patch.platform.patch_step5_host_timing  # noqa
+
+# S4 enabler（仅图模式需要：VLLM_STEP5_DECODE_TOKEN_CAP=16 把每步 decode 压到固定 16 token；
+# 默认 0 = 不改变调度 = 对方原行为）
+import vllm_ascend.patch.platform.patch_step5_decode_cap  # noqa
+
+# S2 PP token shm v2（从 60ms 树移植，2026-11-19）：把 non-last stage 的上一步采样
+# token 从 scheduler payload 解耦到 host 共享内存环。全部默认关：
+#   VLLM_STEP5_PP_SHM=1                总开关（reader/writer/early publish 一起装）
+#   VLLM_STEP5_PP_DEV_TOKENS=1         固定 current_step+pp_size 旋转 fence（可单独开）
+#   VLLM_STEP5_MAX_CONCURRENT_BATCHES  队列深度（0=上游；出货 5）
+#   VLLM_STEP5_MQ_MAX_CHUNKS           MessageQueue 槽位（0=上游 10；出货 16）
+#   VLLM_STEP5_POP_FIRST               pop-first 引擎循环（默认 0，历史负结果）
+import vllm_ascend.patch.platform.patch_step5_batch_queue  # noqa
+import vllm_ascend.patch.platform.patch_step5_engine_pop_first  # noqa
+import vllm_ascend.patch.platform.patch_step5_pp_dev_tokens  # noqa
+import vllm_ascend.patch.platform.patch_step5_pp_shm_tokens  # noqa
+
+# 60ms 树剩余项（2026-11-20 核对时发现的漏移植）：Step5RMSNorm 融合。
+# MTP draft 的 enorm/hnorm/shared-head norm 从 5-kernel fp32 分解换成单 kernel
+# `torch_npu.npu_rms_norm`（本 checkpoint 实测逐位一致，PP3 约 -0.28ms/step）；
+# 默认开（VLLM_STEP5_FUSED_RMSNORM=1），=0 回退上游分解。
+import vllm_ascend.patch.platform.patch_step5_rms_norm  # noqa
+
+# triton-ascend 3.2.x 图捕获 launcher 模板（2026-11-23 A/B 降版用，来源
+# tianzg 10_fix_triton 轮已验证版）：替换 driver.generate_npu_wrapper_src，
+# 捕获期跳过同步 rtMemcpy/流同步、lock memset 改 aclrtMemsetAsync 录进图、
+# lock/workspace 复用 warmup 缓存。3.6 下无 generate_npu_wrapper_src ⇒ 整模块
+# no-op（3.6 的捕获修复走 triton36_capfix overlay）。回退：=0。
+import vllm_ascend.patch.platform.patch_step5_triton_capture  # noqa
+
 import vllm_ascend.patch.platform.patch_eplb  # noqa
 import vllm_ascend.patch.platform.patch_fused_moe  # noqa
 import vllm_ascend.patch.platform.patch_dp_device_ids  # noqa
 import vllm_ascend.patch.platform.patch_vision  # noqa
 import vllm_ascend.patch.platform.patch_glm5next_config  # noqa
 import vllm_ascend.patch.platform.patch_decode_bench_connector  # noqa
-
-# [22_dev_step5 2026-11-12 exp_dev 移植] 树侧 triton capture 兼容模板
-# (10_fix_triton)：import 时 monkey-patch triton-ascend driver 模块（进程内替换，
-# 不修改 triton 包文件——约束：不改 triton-ascend 代码）。门控
-# VLLM_STEP5_PATCH_TRITON_CAPTURE 默认 0，图模式启动脚本显式置 1。
-#
-# 定版（2026-11-16 用户裁定）：triton-ascend 定版 **3.2.2**（generate_npu_
-# wrapper_src 路径），3.6.0 为临时版本已弃用并整体留档 exp_dev3.6.0 分支。
-# 本分支仅保留 3.2.x 补丁（patch_triton_capture_32x.py），不残留任何
-# 3.6.0 专属代码。
-def _patch_step5_triton_capture() -> None:
-    """triton-ascend 3.2.x capture 补丁挂载（generate_npu_wrapper_src 替换）。"""
-    import logging
-
-    logger = logging.getLogger(__name__)
-    try:
-        from triton.backends.ascend import driver as _ascend_driver
-    except Exception as exc:  # triton 包缺失/非 ascend 形态：保持基线不变
-        logger.warning(
-            "Step5 capture patch skipped: cannot import triton.backends.ascend.driver (%s)",
-            exc,
-        )
-        return
-
-    if hasattr(_ascend_driver, "generate_npu_wrapper_src"):
-        # 3.2.x 路径（该函数是 patch 的替换目标，必须在 import 时存在）
-        import vllm_ascend.patch.platform.patch_triton_capture_32x  # noqa: F401
-        logger.info("Step5 capture patch: applied 3.2.x template (generate_npu_wrapper_src)")
-    else:
-        logger.warning(
-            "Step5 capture patch skipped: driver has no generate_npu_wrapper_src "
-            "(triton-ascend 定版为 3.2.x；其它版本不受支持)"
-        )
-
-
-if os.getenv("VLLM_STEP5_PATCH_TRITON_CAPTURE", "0") == "1":
-    _patch_step5_triton_capture()

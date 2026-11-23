@@ -1,0 +1,205 @@
+#
+# Copyright (c) 2025 Huawei Technologies Co., Ltd. All Rights Reserved.
+# This file is a part of the vllm-ascend project.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Cap the number of decode tokens scheduled per engine step (STEP5).
+
+Why this exists
+---------------
+With V2 model runner + PP + async scheduling the scheduler already throttles
+every request to one decode per ``pp_size`` engine steps
+(``Request.next_decode_eligible_step``), but the *number of requests* that
+become eligible on the same step is not bounded: after a prefill wave all
+``max_num_seqs`` requests enter decode together and stay in lockstep, so a
+decode step can carry ``max_num_seqs * (1 + K)`` tokens (16 * 4 = 64 for the
+PP4 x TP4 / MTP K=3 deployment).
+
+``FULL_DECODE_ONLY`` ACL graphs are captured for a fixed set of token counts.
+A decode batch above the largest captured size silently falls back to eager,
+which measured >1s per step on this build, and batches below it are padded up
+to the captured size, so every step pays the full 64-slot compute even when
+only one or two requests actually decode.
+
+Fencing the excess requests for a single step turns the admission into a
+round robin: the scheduled requests are re-throttled for ``pp_size`` steps, so
+the next step admits the next batch. Steady state then carries
+``ceil(max_num_seqs / pp_size)`` decodes per step (4 for cc=16), which fits a
+much smaller capture size and removes the eager fallback cliff.
+
+Activation: ``VLLM_STEP5_DECODE_TOKEN_CAP=<tokens>`` (default 16 = enabled,
+matching the 60ms-tree shipped config; ``=0`` disables).
+Fencing is per step only: the cap is enforced by raising
+``next_decode_eligible_step`` for the excess requests before delegating to
+``Scheduler.schedule()`` and restoring it afterwards, so no request is ever
+delayed by more than one step and prefill requests are never fenced.
+
+Measured note (2026-10-31, ``benchmark_result_pd/burst4k_*``): do **not** try
+to batch admissions into a phase-aligned burst (one 64-token step followed by
+``pp_size - 1`` empty steps).  On PP4 an empty engine step still costs ~38 ms
+of pipeline handshake, so a burst round (4 steps) takes ~134 ms against ~81 ms
+for the uniform round robin -- and cc4 (16-token burst) is just as slow, which
+proves the empty steps, not the heavy step, are the cost.  Uniform admissions
+that keep every step busy are the right shape for this stack.
+"""
+
+from __future__ import annotations
+
+import os
+from functools import wraps
+
+from vllm.logger import logger
+
+_PATCHED = False
+
+
+def _token_cap() -> int:
+    try:
+        return max(0, int(os.environ.get("VLLM_STEP5_DECODE_TOKEN_CAP", "16")))
+    except ValueError:
+        return 0
+
+
+def _decode_tokens_if_scheduled(scheduler, request) -> int:
+    """Tokens this request would schedule now if it decoded, or -1 if it is
+    not a pure decode (prefill tail / catch-up) and must stay schedulable."""
+    if getattr(request, "is_prefill_chunk", False):
+        return -1
+    # Never defer the first decode after prefill.  On V2+PP the first
+    # post-prefill step carries the token sampled at the end of prefill, and
+    # skipping that step leaves the non-last PP ranks without
+    # ``new_token_ids`` (they raise ``IndexError`` in
+    # gpu_model_runner._update_states when the scheduler's cached entry is an
+    # empty list).  A request only has tokens computed past its prompt once
+    # that hand-off happened, so that is the safe fence boundary.
+    if request.num_computed_tokens <= request.num_prompt_tokens:
+        return -1
+    num_new = (
+        request.num_tokens_with_spec
+        + request.num_output_placeholders
+        - request.num_computed_tokens
+    )
+    # Catch-up decodes (a decode that is behind its pending placeholders) are
+    # counted like any other decode.  If a wave of them lands in one step the
+    # batch grows past the captured graph size and the step falls back to
+    # eager (>1 s per step on this build), which dominates the average latency;
+    # fencing the excess keeps every decode step inside the capture.  The
+    # prefill-tail guard above keeps real prefill out of this budget.
+    return max(int(num_new), 0)
+
+
+def _record_stats(scheduler, candidates: int, admitted: int, budget: int) -> None:
+    """Periodic admission statistics (VLLM_STEP5_DECODE_CAP_DEBUG=1)."""
+    if os.environ.get("VLLM_STEP5_DECODE_CAP_DEBUG", "0") != "1":
+        return
+    stats = getattr(scheduler, "_step5_cap_stats", None)
+    if stats is None:
+        stats = scheduler._step5_cap_stats = [0] * 4  # steps, candidates, admitted, tokens
+    stats[0] += 1
+    stats[1] += candidates
+    stats[2] += admitted
+    stats[3] += _token_cap() - budget
+    if stats[0] % 100 == 0:
+        n = stats[0]
+        logger.info(
+            "STEP5 decode cap: steps=%d avg_candidates=%.2f avg_admitted=%.2f "
+            "avg_tokens=%d",
+            n,
+            stats[1] / n,
+            stats[2] / n,
+            stats[3] // n,
+        )
+        for i in range(4):
+            stats[i] = 0
+
+
+def _apply_patch() -> None:
+    global _PATCHED
+    if _PATCHED or _token_cap() <= 0:
+        return
+    _PATCHED = True
+
+    from vllm.v1.core.sched.scheduler import Scheduler
+
+    if getattr(Scheduler.schedule, "_vllm_ascend_step5_decode_cap", False):
+        return
+
+    original_schedule = Scheduler.schedule
+
+    @wraps(original_schedule)
+    def _capped_schedule(self, *args, **kwargs):
+        cap = _token_cap()
+        if cap <= 0:
+            return original_schedule(self, *args, **kwargs)
+
+        # schedule() bumps current_step first; this is the step being built.
+        step = self.current_step + 1
+        candidates: list[tuple[int, int, object, int]] = []
+        for index, request in enumerate(self.running):
+            num_new = _decode_tokens_if_scheduled(self, request)
+            if num_new < 0:
+                continue
+            if step < request.next_decode_eligible_step:
+                continue
+            if (
+                request.num_output_placeholders > 0
+                and request.num_computed_tokens
+                + 2
+                - request.num_output_placeholders
+                >= request.num_prompt_tokens + request.max_tokens
+            ):
+                # Async scheduling: request is provably done; it is skipped by
+                # the scheduler itself, so it must not consume the budget.
+                continue
+            candidates.append(
+                (request.next_decode_eligible_step, index, request, num_new)
+            )
+
+        budget = cap
+        fenced: list[tuple[object, int]] = []
+        # Admit the most overdue requests first (FIFO by eligibility age) so a
+        # deferral cannot let a freshly eligible request jump the queue.
+        for _, _, request, num_new in sorted(
+            candidates, key=lambda item: (item[0], item[1])
+        ):
+            if num_new <= budget:
+                budget -= num_new
+                continue
+            if budget == cap:
+                # Never starve: always admit the first decode of the step.
+                budget -= num_new
+                continue
+            fenced.append((request, request.next_decode_eligible_step))
+            # `step` is current_step+1 at the eligibility check inside
+            # schedule(); step+1 makes the request ineligible for that check.
+            request.next_decode_eligible_step = step + 1
+
+        if not fenced:
+            _record_stats(self, len(candidates), len(candidates), budget)
+            return original_schedule(self, *args, **kwargs)
+        try:
+            return original_schedule(self, *args, **kwargs)
+        finally:
+            for request, saved in fenced:
+                request.next_decode_eligible_step = saved
+            _record_stats(self, len(candidates), len(candidates) - len(fenced), budget)
+
+    _capped_schedule._vllm_ascend_step5_decode_cap = True  # type: ignore[attr-defined]
+    Scheduler.schedule = _capped_schedule
+    logger.info(
+        "STEP5 decode admission cap enabled: %d tokens per engine step",
+        _token_cap(),
+    )
+
+
+_apply_patch()

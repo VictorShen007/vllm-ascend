@@ -19,6 +19,7 @@
 
 import logging
 import math
+import os
 import sys
 import time
 from collections import defaultdict, deque
@@ -294,6 +295,45 @@ class ExecuteModelState(NamedTuple):
     ec_connector_output: "ECConnectorOutput | None"
     cudagraph_stats: CUDAGraphStat | None
     batch_desc: BatchDescriptor
+
+
+# S3（从我们 60ms 树移植，2026-11-17）：把 draft-id 的阻塞 D2H 从 worker 主线程
+# 挪到 async-output busy-loop（get_output），并用 8 槽 pinned ring 承载多个在飞步。
+# 默认 0 = 上游行为（sample_tokens 末尾同步 .cpu().tolist()）。
+_STEP5_DRAFT_RING_SIZE = 8
+_STEP5_DEFER_DRAFT_D2H = os.environ.get("VLLM_STEP5_DEFER_DRAFT_D2H", "1") == "1"
+# S2（2026-11-19 移植）：PP token shm v2 的写端挂在 _Step5AsyncGPUModelRunnerOutput.get_output
+# （早发布后的 draft 补写 / 回退整行发布）。PP_SHM 打开时必须用这个子类，即使 S3 的
+# deferred draft D2H 没开（draft_pending=None 时行为与基类一致）。
+_STEP5_PP_SHM_OUTPUT = os.environ.get("VLLM_STEP5_PP_SHM", "1") == "1"
+
+
+class _Step5AsyncGPUModelRunnerOutput(AsyncGPUModelRunnerOutput):
+    """AsyncModelRunnerOutput that also fills the deferred draft ids.
+
+    ``spec_token_ids`` cannot be produced in ``sample_tokens`` without draining
+    the device (the draft graph must finish first). Deferring the blocking read
+    to ``get_output()`` -- which runs on the worker's async-output busy-loop
+    thread after this RPC has returned -- lets the worker main thread start the
+    next step immediately.
+    """
+
+    def __init__(self, *, draft_pending=None, **kwargs):
+        super().__init__(**kwargs)
+        self._step5_draft_pending = draft_pending
+
+    def get_output(self):
+        output = super().get_output()
+        if self._step5_draft_pending is not None:
+            pending, out_req_ids = self._step5_draft_pending
+            try:
+                output.spec_token_ids = NPUModelRunner._step5_materialize_draft_ids(
+                    pending, out_req_ids
+                )
+            except Exception:  # never take the engine down for a perf path
+                logger.exception("STEP5 deferred draft-id materialization failed")
+                output.spec_token_ids = None
+        return output
 
 
 class NPUModelRunner(GPUModelRunner):
@@ -2004,6 +2044,8 @@ class NPUModelRunner(GPUModelRunner):
         # it is updated even when the CPU copy itself is skipped.
         if torch.is_tensor(self._draft_token_ids):  # type: ignore[has-type]
             self.prev_num_spec_tokens = self._draft_token_ids.shape[1]  # type: ignore[has-type]
+        # S3（从我们 60ms 树移植）：本步的 deferred 记录在每个 copy 前重置。
+        self._step5_draft_pending = None
         if not self.num_spec_tokens:
             return
         if self.use_async_scheduling and not (
@@ -2026,15 +2068,76 @@ class NPUModelRunner(GPUModelRunner):
         # K) to the *actual* draft width. Under dynamic SD the produced width
         # can be < max, so an unsliced copy would shape-mismatch.
         num_spec_tokens = draft_token_ids.shape[1]
+        # S3：PP decode 在 sample_tokens 末尾的阻塞 ``.cpu().tolist()`` 上被串行化
+        # （~15ms/步）。改为 8 槽轮转 slot（async-output busy-loop 可能在下一次
+        # copy 已经入队后才读），由 get_output() 物化。
+        use_ring = (
+            _STEP5_DEFER_DRAFT_D2H
+            and get_pp_group().world_size > 1
+            and not zeros_only
+        )
+        if use_ring:
+            ring_buf, ring_event = self._step5_draft_cpu_slot()
+            pending_req_ids = self._draft_token_req_ids
+        else:
+            ring_buf, ring_event = (
+                self.draft_token_ids_cpu,
+                self.draft_token_ids_event,
+            )
         with torch.npu.stream(self.draft_token_ids_copy_stream):
             if not zeros_only:
                 self.draft_token_ids_copy_stream.wait_stream(default_stream)
-                self.draft_token_ids_cpu[:num_reqs, :num_spec_tokens].copy_(
+                ring_buf[:num_reqs, :num_spec_tokens].copy_(
                     draft_token_ids, non_blocking=True
                 )
             else:
-                self.draft_token_ids_cpu[:num_reqs, :num_spec_tokens] = 0
-            self.draft_token_ids_event.record()
+                ring_buf[:num_reqs, :num_spec_tokens] = 0
+            ring_event.record()
+        if use_ring:
+            self._step5_draft_pending = (
+                ring_buf,
+                ring_event,
+                pending_req_ids,
+                num_reqs,
+                num_spec_tokens,
+            )
+
+    def _step5_draft_cpu_slot(self) -> tuple[torch.Tensor, torch.Event]:
+        """Next rotating pinned CPU buffer + event for the draft-id D2H."""
+        ring = getattr(self, "_step5_draft_ring", None)
+        if ring is None:
+            template = self.draft_token_ids_cpu
+            assert template is not None
+            ring = [
+                (
+                    torch.empty(
+                        tuple(template.shape),
+                        dtype=template.dtype,
+                        device="cpu",
+                        pin_memory=True,
+                    ),
+                    torch.Event(),
+                )
+                for _ in range(_STEP5_DRAFT_RING_SIZE)
+            ]
+            self._step5_draft_ring = ring
+            self._step5_draft_ring_idx = 0
+        idx = self._step5_draft_ring_idx % _STEP5_DRAFT_RING_SIZE
+        self._step5_draft_ring_idx += 1
+        return ring[idx]
+
+    @staticmethod
+    def _step5_materialize_draft_ids(pending, out_req_ids):
+        """Blocking read of a ring slot, as the pre-10-31 sync path did."""
+        cpu_buf, event, req_ids, num_reqs, num_spec_tokens = pending
+        event.synchronize()
+        if not req_ids or num_spec_tokens <= 0:
+            return None
+        draft_ids_list = cpu_buf[:num_reqs, :num_spec_tokens].tolist()
+        if not draft_ids_list:
+            return None
+        draft_by_req_id = dict(zip(req_ids, draft_ids_list))
+        return [draft_by_req_id.get(req_id, []) for req_id in out_req_ids]
 
     def take_draft_token_ids(self) -> DraftTokenIds | None:
         out = super().take_draft_token_ids()
@@ -2636,20 +2739,38 @@ class NPUModelRunner(GPUModelRunner):
                 self.finalize_kv_connector()
 
             draft_token_ids = self._draft_token_ids if use_pp_spec_decode else None
+            draft_pending = None
             if draft_token_ids is not None:
-                if isinstance(draft_token_ids, torch.Tensor):
-                    num_reqs = draft_token_ids.shape[0]
-                    draft_ids_list = draft_token_ids[:num_reqs].cpu().tolist()
-                    draft_req_ids = self._draft_token_req_ids
+                pending = (
+                    getattr(self, "_step5_draft_pending", None)
+                    if isinstance(draft_token_ids, torch.Tensor)
+                    else None
+                )
+                if (
+                    isinstance(draft_token_ids, torch.Tensor)
+                    and self.use_async_scheduling
+                    and pending is not None
+                    and _STEP5_DEFER_DRAFT_D2H
+                ):
+                    # S3（从我们 60ms 树移植）：把阻塞 D2H 推迟到 async output 的
+                    # get_output()（worker busy-loop 线程）。draft id 只在这些请求
+                    # 下一次被调度（pp_size 步后）时需要，主线程可以立即开始下一步。
+                    draft_pending = (pending, req_ids_output_copy)
+                    self._step5_draft_pending = None
                 else:
-                    draft_ids_list = draft_token_ids
-                    draft_req_ids = self.input_batch.req_ids
-                if draft_ids_list and draft_req_ids:
-                    draft_by_req_id = dict(zip(draft_req_ids, draft_ids_list))
-                    output_spec_token_ids = [
-                        draft_by_req_id.get(req_id, [])
-                        for req_id in req_ids_output_copy
-                    ]
+                    if isinstance(draft_token_ids, torch.Tensor):
+                        num_reqs = draft_token_ids.shape[0]
+                        draft_ids_list = draft_token_ids[:num_reqs].cpu().tolist()
+                        draft_req_ids = self._draft_token_req_ids
+                    else:
+                        draft_ids_list = draft_token_ids
+                        draft_req_ids = self.input_batch.req_ids
+                    if draft_ids_list and draft_req_ids:
+                        draft_by_req_id = dict(zip(draft_req_ids, draft_ids_list))
+                        output_spec_token_ids = [
+                            draft_by_req_id.get(req_id, [])
+                            for req_id in req_ids_output_copy
+                        ]
 
         model_runner_output = ModelRunnerOutput(
             req_ids=req_ids_output_copy,
@@ -2720,7 +2841,13 @@ class NPUModelRunner(GPUModelRunner):
                     :total
                 ].clone(),
             )
-        async_output = AsyncGPUModelRunnerOutput(
+        # S3：deferred draft id 由 async-output 线程在 get_output() 里物化。
+        async_output_cls = (
+            _Step5AsyncGPUModelRunnerOutput
+            if (draft_pending is not None or _STEP5_PP_SHM_OUTPUT)
+            else AsyncGPUModelRunnerOutput
+        )
+        async_output = async_output_cls(
             model_runner_output=model_runner_output,
             sampled_token_ids=sampler_output.sampled_token_ids,
             logprobs_tensors=sampler_output.logprobs_tensors,
@@ -2728,11 +2855,15 @@ class NPUModelRunner(GPUModelRunner):
             async_output_copy_stream=self.async_output_copy_stream,
             vocab_size=self.input_batch.vocab_size,
             routed_experts=routed_experts_snapshot,
+            **({"draft_pending": draft_pending} if draft_pending is not None else {}),
         )
         self.input_batch.set_async_sampled_token_ids(
             async_output.sampled_token_ids_cpu,
             async_output.async_copy_ready_event,
         )
+        # S2：async-output 线程的 shm 写端按 (local step, req_ids) 配对本步的
+        # 早发布槽位；worker.execute_model 每个 RPC 步维护一次这个计数。
+        async_output._step5_tl_step = getattr(self, "_step5_tl_step", 0)
         return async_output
 
     # overwrite _sample for lmhead_tp_enable and need_accepted_tokens
@@ -5525,3 +5656,18 @@ def update_pass_config(model_runner):
         yield
     finally:
         model_runner.compilation_config.pass_config.enable_sp = original_pass_config_sp
+
+
+# S10 诊断工具（默认关）：host-path 分阶段计时，只有 VLLM_STEP5_HOST_TIMING=1 才生效。
+from vllm_ascend.worker.step5_host_timing import install as _step5_install_host_timing  # noqa: E402
+
+_step5_install_host_timing(NPUModelRunner)
+
+try:  # S2 PP token shm v2 hooks（no-op unless VLLM_STEP5_PP_SHM=1）
+    from vllm_ascend.patch.platform.patch_step5_pp_shm_tokens import (
+        install_hooks as _step5_shm_install_hooks,
+    )
+
+    _step5_shm_install_hooks()
+except Exception:  # pragma: no cover - never take the worker down
+    pass

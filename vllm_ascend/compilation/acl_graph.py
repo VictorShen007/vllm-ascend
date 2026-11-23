@@ -26,9 +26,6 @@ from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from ..utils import vllm_version_is, weak_ref_tensors
 
 _acl_graph_wrappers: weakref.WeakSet[Any] = weakref.WeakSet()
-# [22_dev_step5 exp_dev 移植 2026-11-12] exp_dev 版中的 decode 战役诊断代码
-# （A2-E event sync / P1B host-delay 探针 / P3 probe / draft graph pool /
-# draft replay sync skip）本次不同步（decode 优化方案另行迁移），已删除。
 _STREAM_RESOURCE_ERROR_CODE = "207008"
 _STREAM_RESOURCE_ERROR_MARKERS = (
     "insufficient_stream_resources",
@@ -59,6 +56,35 @@ class ACLGraphEntry:
     # for aclgraph debugging, track the input addresses
     # during capture, and check if they are the same during replay
     input_addresses: list[int] | None = None
+
+
+def _maybe_dump_aclgraph(aclgraph: torch.npu.NPUGraph, entry: "ACLGraphEntry") -> None:
+    """S1 诊断（从我们 60ms 树移植，10-28 方法）：导出 captured graph JSON。
+
+    仅 ``VLLM_STEP5_GRAPH_DUMP_PATH`` 设置时生效；用于比对 target/draft 图内
+    HCCL task 的 notify id 序列（图内集合通信错序会表现为某个 SignalWait
+    永远等不到对应的 SignalRecord）。
+    """
+    dump_root = os.environ.get("VLLM_STEP5_GRAPH_DUMP_PATH")
+    if not dump_root:
+        return
+    try:
+        os.makedirs(dump_root, exist_ok=True)
+        desc = entry.batch_descriptor
+        kind = "draft" if _EXTRA_CTX.is_draft_model else "target"
+        try:
+            grank = torch.distributed.get_rank() if torch.distributed.is_initialized() else -1
+        except Exception:
+            grank = -1
+        fname = (
+            f"graph_rank{grank:02d}_{kind}"
+            f"t{desc.num_tokens}_r{desc.num_reqs}_u{int(desc.uniform)}.json"
+        )
+        path = os.path.join(dump_root, fname)
+        aclgraph.debug_dump(path)
+        logger.info("ACL graph dumped to %s", path)
+    except Exception as exc:  # pragma: no cover - diagnostics only
+        logger.warning("ACL graph debug_dump failed: %r", exc)
 
 
 class ACLGraphWrapper:
@@ -121,6 +147,7 @@ class ACLGraphWrapper:
         _acl_graph_wrappers.add(self)
 
     def __getattr__(self, key: str):
+        # allow accessing the attributes of the runnable.
         # allow accessing the attributes of the runnable.
         if hasattr(self.runnable, key):
             return getattr(self.runnable, key)
@@ -188,21 +215,16 @@ class ACLGraphWrapper:
                 get_offloader().sync_prev_onload()
                 forward_context.capturing = True
                 try:
-                    # [step5 probe] VLLM_ASCEND_CAPTURE_RELAXED=1 uses RELAXED capture
-                    # mode so capture-time host-copy ops (e.g. triton syncBlockLock H2D
-                    # init memcpy) are allowed instead of rejected with EE1016.
-                    # Ported 2026-10-22 from the validated K=0 FULL-graph recipe
-                    # (docs/ai/tmp/03_MTP关_图模式跑通.md); env-gated, default global.
+                    # S1（从我们 60ms 树移植）：VLLM_ASCEND_CAPTURE_RELAXED=1 用 RELAXED 捕获模式，
+                    # 允许 triton launcher 的同步 rtMemcpy（如 _prepare_indexer_segments_scan 的参数上传）
+                    # 在捕获期执行，否则报 107030 EE1016（GLOBAL 模式禁止 host-copy）。
                     capture_error_mode = (
                         "relaxed"
                         if os.environ.get("VLLM_ASCEND_CAPTURE_RELAXED", "0") == "1"
                         else "global"
                     )
-                    with torch.npu.graph(
-                        aclgraph,
-                        pool=self.graph_pool,
-                        capture_error_mode=capture_error_mode,
-                    ):
+                    with torch.npu.graph(aclgraph, pool=self.graph_pool,
+                                         capture_error_mode=capture_error_mode):
                         # `output` is managed by pytorch's aclgraph pool
                         output = self.runnable(*args, **kwargs)
                         # Join offloader's copy stream after forward to avoid
@@ -237,6 +259,11 @@ class ACLGraphWrapper:
                         ) from exc
                     raise
 
+            # S1 诊断（从我们 60ms 树移植，10-28 方法）：导出 captured graph JSON，
+            # 用于比对 target/draft 图内 HCCL task 的 notify id 序列。
+            # 仅 VLLM_STEP5_GRAPH_DUMP_PATH 设置时生效（默认关）。
+            _maybe_dump_aclgraph(aclgraph, entry)
+
             # here we always use weak ref for the workspaces
             # to save memory
             global _graph_params
@@ -268,8 +295,6 @@ class ACLGraphWrapper:
             )
 
         logger.info_once("Replaying aclgraph")
-        # 22_dev_step5 Round-1 诊断（2026-11-16）：回放计数器+时间戳+首个张量形状。
-        # 纪律要求：次数类证据用计数器，禁用 info_once 行。
         # In async scheduling or multi-threaded (MT) scenarios, it is possible that
         # the CPU's record event (from update_attn_params) for the iteration i completes
         # before the grph replay of iteration i-1.
@@ -281,19 +306,60 @@ class ACLGraphWrapper:
         # When FULL + EAGLE draft (merge path), replay does not need this barrier.
         is_draft_eagle = _EXTRA_CTX.is_draft_model and self.use_eagle
         need_sync = self.runtime_mode == CUDAGraphMode.FULL and not is_draft_eagle
-        # Ported 2026-10-22 from the validated K=3 FULL+MTP line
-        # (docs/ai/tmp/mtp_open/20261022_工作总结.md §14.12): FULL_DECODE_ONLY
-        # skips the barrier above, but the async input/param updates race
-        # with the replay.  Two observed symptoms on their online graph
-        # service: flaky MTE invalid-GM traps inside captured DSA kernels,
-        # and silent output degeneration (stale inputs read by the decode
-        # step).  The barrier is therefore ON BY DEFAULT for graph replay;
-        # set VLLM_STEP5_GRAPH_REPLAY_SYNC=0 only for experiments.
+        # S1（从我们 60ms 树移植）：FULL_DECODE_ONLY 本身不进入上面的 barrier，但
+        # async input/param 更新会和 replay 竞争（实测：MTE invalid-GM trap 或输出静默退化）。
+        # 因此图回放默认 ON barrier；只有实验时才设 VLLM_STEP5_GRAPH_REPLAY_SYNC=0。
         if os.environ.get("VLLM_STEP5_GRAPH_REPLAY_SYNC", "1") == "1":
             need_sync = True
+        _replay_role = "draft" if _EXTRA_CTX.is_draft_model else "target"
+        # S3（60ms 树出货值 = 0）：draft 图回放前的 host sync 默认去掉（target 保留
+        # barrier）。=1 恢复旧行为。
+        if (
+            _replay_role == "draft"
+            and os.environ.get("VLLM_STEP5_DRAFT_REPLAY_SYNC", "0") == "0"
+        ):
+            need_sync = False
+        # S1 诊断（默认关）：把 replay 的四个阶段按 rank 落到文件，用来区分
+        # "卡在 barrier（上一步没跑完）" 和 "卡在 replay 内部（图内依赖/通信）"。
+        # VLLM_STEP5_REPLAY_TRACE=<dir> 时生效，每进程一个文件。
+        _trace_dir = os.environ.get("VLLM_STEP5_REPLAY_TRACE")
+        _trace_fh = None
+        if _trace_dir:
+            try:
+                os.makedirs(_trace_dir, exist_ok=True)
+                _trace_fh = open(
+                    os.path.join(_trace_dir, f"replay_{os.getpid()}.log"), "a", buffering=1
+                )
+            except Exception:
+                _trace_fh = None
+
+        def _tr(tag):
+            if _trace_fh is None:
+                return
+            try:
+                import time as _t
+
+                _trace_fh.write(f"{_t.time():.3f} {tag}\n")
+            except Exception:
+                pass
+
+        _tr(f"pre_sync role={_replay_role} need_sync={need_sync} tok={entry.batch_descriptor.num_tokens}")
         if not self.enable_enpu and need_sync:
-            torch.npu.current_stream().synchronize()
+            if os.environ.get("VLLM_STEP5_REPLAY_SYNC_ALL", "0") == "1":
+                torch.npu.synchronize()
+            else:
+                torch.npu.current_stream().synchronize()
+        _tr("post_sync")
         entry.aclgraph.replay()
+        _tr("post_replay")
+        # S1 卡点定位（11-17）：实测 PP0 的 replay 在设备侧永不结束
+        # （AICore 0%，plog stream_id=2 sqHead 停在图的 ~1/3）。
+        # VLLM_STEP5_REPLAY_TAIL_SYNC=1 在 replay 后立刻把设备等空，
+        # 用来区分"图内卡死"与"replay 之后还有未完成工作"。
+        if os.environ.get("VLLM_STEP5_REPLAY_TAIL_SYNC", "0") == "1":
+            _tr("tail_sync_begin")
+            torch.npu.synchronize()
+            _tr("tail_sync_end")
         return entry.output
 
 

@@ -660,6 +660,12 @@ class NPUWorker(WorkerBase):
         self,
         scheduler_output: "SchedulerOutput",
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput | None:
+        # S2（PP token shm v2）：每 RPC 步的本地计数，仅用于 shm 环形槽位配对
+        # （writer 在 _bookkeeping_sync 记 step，async-output 线程在 get_output
+        # 用同一个值找回同一步的早发布槽位）。不改变任何计算路径。
+        _step5_tl_step = int(getattr(self, "_step5_tl_step", 0)) + 1
+        self._step5_tl_step = _step5_tl_step
+        self.model_runner._step5_tl_step = _step5_tl_step
         self.log_memory_stats()
         # enable msMonitor to monitor the performance of vllm-ascend
         if get_ascend_config().msmonitor_use_daemon:

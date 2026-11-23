@@ -25,6 +25,7 @@ before consuming the older output, so updating ``request.spec_token_ids`` from
 from __future__ import annotations
 
 import copy
+import os
 from functools import wraps
 from itertools import chain
 
@@ -147,6 +148,113 @@ def _patch_scheduler_update_after_schedule() -> None:
 
     _patched_update_after_schedule._vllm_ascend_pp_mtp_inflight_patched = True  # type: ignore[attr-defined]
     Scheduler._update_after_schedule = _patched_update_after_schedule
+
+
+def _token_fence_enabled() -> bool:
+    return os.environ.get("VLLM_STEP5_PP_TOKEN_FENCE", "1") != "0"
+
+
+_PAYLOAD_FENCE_LOG_COUNT = 0
+
+
+def _patch_scheduler_token_payload_fence() -> None:
+    """Fence decodes whose sampled-token payload is not ready yet.
+
+    S1（从我们 60ms 树移植，20261030 修复集）：PP 上非 last stage 用
+    ``scheduled_cached_reqs.new_token_ids``（调度器对
+    ``all_token_ids[num_computed_tokens:...]`` 的快照）构造 input_ids。
+    当同一请求的上一 decode 步仍在流水线中（调度器跑在采样 token 前面）时，
+    该切片为空：该 stage 会用陈旧 token 解码，且各 PP stage 的 batch 组成
+    不一致（eager 实测 :2991 ``sync_and_slice_intermediate_tensors`` 形状
+    不匹配崩溃；graph 实测多请求回放后挂死）。
+
+    现有的 ``next_decode_eligible_step`` 闸门通常能防住，但它在“任何一次
+    输出到达”时就清零。本 fence 在 schedule 时复查真实 payload 条件，把
+    请求推迟一步；在飞输出会再次清除闸门。至少保留一个请求可调度，
+    因此一步不会完全为空。
+    """
+    from vllm.v1.core.sched.scheduler import Scheduler
+
+    if getattr(
+        Scheduler.schedule,
+        "_vllm_ascend_token_payload_fence",
+        False,
+    ):
+        return
+
+    original_schedule = Scheduler.schedule
+
+    @wraps(original_schedule)
+    def _payload_fenced_schedule(self, *args, **kwargs):
+        if not _token_fence_enabled() or not _use_pp_ipc_runtime_patch(
+            getattr(self, "vllm_config", None),
+            getattr(self, "use_pp", False),
+        ):
+            return original_schedule(self, *args, **kwargs)
+
+        # schedule() bumps current_step first; this is the step being built.
+        step = self.current_step + 1
+        fenced: list[tuple[object, int]] = []
+        for request in self.running:
+            num_ready_tokens = len(request.all_token_ids)
+            if step < request.next_decode_eligible_step:
+                # Already deferred by the PP in-flight gate: not scheduled this
+                # step anyway.
+                continue
+            num_new = (
+                request.num_tokens_with_spec
+                + request.num_output_placeholders
+                - request.num_computed_tokens
+            )
+            if num_new <= 0:
+                # Nothing to schedule for this request either.
+                continue
+            if getattr(request, "is_prefill_chunk", False):
+                # Prefill chunks always carry their prompt slice as payload.
+                continue
+            if (
+                request.num_output_placeholders <= 0
+                and request.num_computed_tokens < num_ready_tokens
+            ):
+                # No sampled token in flight and the payload slice
+                # ``all_token_ids[num_computed:...]`` is non-empty: the
+                # non-last PP stages can build their inputs normally.
+                continue
+            # The step would consume a sampled token the scheduler does not
+            # have yet (its previous decode is still in flight), so the
+            # payload slice would be empty.  Defer by one step; the in-flight
+            # output clears the placeholders and the request becomes eligible
+            # again.  Deferring every request can leave a step with no tokens,
+            # which the engine and the PP workers both handle.
+            fenced.append((request, request.next_decode_eligible_step))
+
+        if not fenced:
+            return original_schedule(self, *args, **kwargs)
+
+        global _PAYLOAD_FENCE_LOG_COUNT
+        _PAYLOAD_FENCE_LOG_COUNT += 1
+        if _PAYLOAD_FENCE_LOG_COUNT <= 20 or _PAYLOAD_FENCE_LOG_COUNT % 1000 == 0:
+            first = fenced[0][0]
+            logger.warning(
+                "STEP5 PP token fence #%d: deferring %d decode(s); e.g. req=%s "
+                "num_computed=%d ready_tokens=%d placeholders=%d",
+                _PAYLOAD_FENCE_LOG_COUNT,
+                len(fenced),
+                first.request_id,
+                first.num_computed_tokens,
+                len(first.all_token_ids),
+                first.num_output_placeholders,
+            )
+        for request, _ in fenced:
+            request.next_decode_eligible_step = step + 1
+        try:
+            return original_schedule(self, *args, **kwargs)
+        finally:
+            for request, saved in fenced:
+                request.next_decode_eligible_step = saved
+
+    _payload_fenced_schedule._vllm_ascend_token_payload_fence = True  # type: ignore[attr-defined]
+    Scheduler.schedule = _payload_fenced_schedule
 
 
 def _patch_scheduler_make_cached_request_data() -> None:
@@ -341,6 +449,7 @@ def _apply_patch() -> None:
     _patch_model_runner_output()
     _patch_engine_core()
     _patch_scheduler_update_after_schedule()
+    _patch_scheduler_token_payload_fence()
     _patch_scheduler_make_cached_request_data()
     _patch_scheduler_update_from_output()
     _patch_model_config_validation()

@@ -40,6 +40,7 @@ truncation hold every row to its own position as causal bound.
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from typing import ClassVar
 
@@ -49,7 +50,6 @@ from vllm.config import VllmConfig
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
 from vllm.models.step5.sparse_summary_cache import Step5DSAScratchWorkspace
-
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionCGSupport,
@@ -74,6 +74,7 @@ from vllm_ascend.worker.step5_csa_slot_manager import (
     CSASlotManager,
 )
 from vllm_ascend.models.step5.dsa_kernels import (
+    _capture_event_barrier,
     _sync_host_ordering,
     indexer_logits_paged,
     topk_select_new,
@@ -223,6 +224,17 @@ class AscendStep5DSAPrefillMetadata:
         return int(self.query_start_loc[-1])
 
 
+# S5 `SHARE_STEP_TENSORS`（11-20 移植）：层无关、**形状相关**的张量提升到
+# per-step metadata 并按形状缓存。原来每个 DSA 层在自己的 forward 里重建
+# `token_to_req`（arange + floordiv）和 plain-decode 的 `cu_seq_lens`（arange）——
+# 这些与层无关（6 个 DSA 层重复 6 份）。实测 `aclnnArange` 10.4µs × 2.17 次/DSA
+# 调用 ⇒ 每步 ~0.1ms 白白重建。
+# 数据相关张量（`seq_lens - 1` / positions 的 cast）**不**进这个缓存：它们每步都变，
+# 留在层内由捕获的图每次回放重算。
+# =0 回退（每层重建，行为与移植前逐位一致）。
+_SHARE_STEP_TENSORS = os.environ.get("VLLM_STEP5_SHARE_STEP_TENSORS", "1") != "0"
+
+
 @dataclass
 class AscendStep5DSADecodeMetadata:
     seq_lens: torch.Tensor
@@ -238,6 +250,18 @@ class AscendStep5DSADecodeMetadata:
     gbsa_metadata: torch.Tensor = None
     """Per-step AICPU scheduling tensor for the (possibly flattened verify)
     decode path, built once in the builder and shared across all layers."""
+
+    token_to_req: torch.Tensor = None
+    """S5 `SHARE_STEP_TENSORS`：``arange(num_decodes*query_len) // query_len``。
+    **只依赖形状**（与请求数据无关），按 (rows, query_len) 缓存一份持久张量、
+    全部 DSA 层只读共享（=0 时为 None，各层自行重建）。
+
+    必须是持久张量：builder 在 ACLgraph **外部**每步执行，图里烘焙的是固定地址，
+    每步新建张量会让回放读到已释放/复用的内存（团队树对上位 metadata 一律用
+    「persistent buffer 原地刷新」就是这个原因）。形状不变 ⇒ 值也不变 ⇒ 零刷新。"""
+
+    cu_seq_lens_i32: torch.Tensor = None
+    """Plain-decode 的 ``arange(num_decodes + 1)`` int32，同样是形状缓存。"""
 
 
 @dataclass
@@ -326,6 +350,22 @@ class AscendStep5DSAMetadataBuilder(
             dtype=torch.int64,
             device=device,
         )
+        # S5 `SHARE_STEP_TENSORS`：形状相关的层无关张量缓存（token_to_req /
+        # cu_seq_lens）。值只依赖形状 ⇒ 一次构建永久有效，且地址稳定（captured
+        # graph 里烘焙的是这个地址），不需要每步刷新。
+        self.step_tensor_cache: dict[tuple, torch.Tensor] = {}
+
+    def _cached_step_tensor(self, key: tuple, build) -> torch.Tensor:
+        """S5 `SHARE_STEP_TENSORS`: one persistent device tensor per shape key.
+
+        ``key`` 必须是**纯形状**（请求数据不能进 key），否则缓存内容会过期；
+        数据相关的张量（``seq_lens - 1`` 等）仍留在层内，图回放时重算。
+        """
+        tensor = self.step_tensor_cache.get(key)
+        if tensor is None:
+            tensor = build()
+            self.step_tensor_cache[key] = tensor
+        return tensor
 
     def _build_gbsa_metadata(
         self,
@@ -372,6 +412,19 @@ class AscendStep5DSAMetadataBuilder(
             max_query_len,
         )
         buffer = self.gbsa_meta_buffers.get(buffer_key)
+        if os.environ.get("VLLM_STEP5_GBSA_KEY_DEBUG", "0") == "1":
+            try:
+                import time
+
+                with open("/tmp/gbsa_keys.log", "a") as _f:
+                    _f.write(
+                        f"{time.time():.3f} pid={os.getpid()} path={path} "
+                        f"graph_shape={graph_shape} key={buffer_key} "
+                        f"num_reqs={int(cu_seqlens_q.shape[0]) - 1} "
+                        f"max_q={max_query_len} buf_hit={buffer is not None}\n"
+                    )
+            except Exception:
+                pass
         if buffer is None:
             self.gbsa_meta_buffers[buffer_key] = metadata
             return metadata
@@ -433,6 +486,20 @@ class AscendStep5DSAMetadataBuilder(
                 require_uniform=True,
             )
         )
+        if os.environ.get("VLLM_STEP5_GBSA_KEY_DEBUG", "0") == "1":
+            try:
+                import time
+
+                with open("/tmp/gbsa_keys.log", "a") as _f:
+                    _f.write(
+                        f"{time.time():.3f} pid={os.getpid()} BUILD "
+                        f"num_decodes={num_decodes} num_prefills={num_prefills} "
+                        f"num_decode_tokens={num_decode_tokens} num_prefill_tokens={num_prefill_tokens} "
+                        f"num_input_tokens={num_input_tokens} graph_shape={graph_shape} "
+                        f"seq_lens={tuple(seq_lens.shape)} qsl={tuple(query_start_loc.shape)}\n"
+                    )
+            except Exception:
+                pass
 
         prefill_metadata: AscendStep5DSAPrefillMetadata | None = None
         active_prefills = 0
@@ -505,16 +572,26 @@ class AscendStep5DSAMetadataBuilder(
             active_decodes = _active_decode_num_reqs(
                 num_decodes, num_decode_tokens, decode_query_len
             )
+            if graph_shape:
+                # S1（根因修复）：图回放使用的是 padded capture 形状；metadata
+                # 必须按 padded 行数构建，否则 buffer_key 与 capture 时不一致
+                # （capture 是 4 请求×4 行，运行时活跃请求可能只有 1/3），
+                # _build_gbsa_metadata 会返回新张量，而 captured graph 仍读
+                # capture 时烘焙的旧 buffer 地址 → GBSA 读到过期 metadata 挂死。
+                padded_decodes = num_input_tokens // max(1, decode_query_len)
+                padded_decodes = min(padded_decodes, int(seq_lens.shape[0]))
+                active_decodes = max(active_decodes, padded_decodes)
             gbsa_metadata = None
             if active_decodes > 0:
                 decode_seq_lens = seq_lens[:active_decodes]
                 if decode_query_len == 1:
                     # Plain decode: one query per request at its own position.
-                    positions = decode_seq_lens.to(torch.int64) - 1
+                    # S1: padded rows may have seq_len 0 -> clamp to safe values.
+                    positions = (decode_seq_lens.to(torch.int64) - 1).clamp_min(0)
                     cu_seq_lens = torch.arange(
                         active_decodes + 1, device=seq_lens.device, dtype=torch.int64
                     )
-                    seqused_kv = decode_seq_lens
+                    seqused_kv = decode_seq_lens.clamp_min(1)
                     max_query_len = 1
                 else:
                     # MTP verify multi-token varlen: each request stays one
@@ -526,14 +603,14 @@ class AscendStep5DSAMetadataBuilder(
                     # causal bound.
                     total = active_decodes * decode_query_len
                     row_base = (
-                        decode_seq_lens.to(torch.int64) - decode_query_len
+                        (decode_seq_lens.to(torch.int64) - decode_query_len).clamp_min(0)
                     ).repeat_interleave(decode_query_len)
                     positions = row_base + (
                         torch.arange(total, device=seq_lens.device, dtype=torch.int64)
                         % decode_query_len
                     )
                     cu_seq_lens = query_start_loc[: active_decodes + 1]
-                    seqused_kv = decode_seq_lens
+                    seqused_kv = decode_seq_lens.clamp_min(1)
                     max_query_len = decode_query_len
                 gbsa_metadata = self._build_gbsa_metadata(
                     positions,
@@ -544,11 +621,37 @@ class AscendStep5DSAMetadataBuilder(
                     path="decode",
                     graph_shape=graph_shape,
                 )
+            # S5 `SHARE_STEP_TENSORS`：形状相关的层无关张量在这里取/建一次，
+            # 全部 DSA 层只读共享（各层原来每步各建一份）。值与原实现逐位相同：
+            #   token_to_req = arange(num_decodes*query_len) // query_len
+            #   plain decode 额外有 cu_seq_lens = arange(num_decodes + 1)
+            shared_token_to_req = None
+            shared_cu_seq_lens_i32 = None
+            if _SHARE_STEP_TENSORS and active_decodes > 0:
+                rows = active_decodes * decode_query_len
+                shared_token_to_req = self._cached_step_tensor(
+                    ("token_to_req", rows, decode_query_len),
+                    lambda: (
+                        torch.arange(rows, device=seq_lens.device, dtype=torch.int32)
+                        // decode_query_len
+                    ),
+                )
+                if decode_query_len == 1:
+                    shared_cu_seq_lens_i32 = self._cached_step_tensor(
+                        ("cu_seq_lens_i32", active_decodes),
+                        lambda: torch.arange(
+                            active_decodes + 1,
+                            device=seq_lens.device,
+                            dtype=torch.int32,
+                        ),
+                    )
             decode_metadata = AscendStep5DSADecodeMetadata(
                 seq_lens=seq_lens[:active_decodes],
                 block_table=block_table[:active_decodes],
                 query_len=decode_query_len,
                 gbsa_metadata=gbsa_metadata,
+                token_to_req=shared_token_to_req,
+                cu_seq_lens_i32=shared_cu_seq_lens_i32,
             )
 
         return AscendStep5DSAMetadata(
@@ -875,14 +978,25 @@ class AscendStep5DSAImpl(AttentionImplBase[AscendStep5DSAMetadata]):
         # max-capacity buffer so the graph-captured decode path never grows it
         # past the bound capacity (the prefill path allocates fresh at live
         # width, matching the reference _score_regions).
-        # With MTP, each request contributes (1 + num_speculative_tokens)
-        # query rows during decode/verify, so the bound capacity must scale by
-        # the same factor; sizing by max_num_seqs alone overflows as soon as
-        # num_reqs > max_num_seqs / (1 + num_speculative_tokens).
-        decode_rows = self.max_num_seqs * (1 + self.num_speculative_tokens)
+        #
+        # Capacity is per *query row*, and an MTP verify batch needs
+        # (num_speculative_tokens + 1) rows per request (K drafts + 1 bonus).
+        # Sizing by ``max_num_seqs`` alone caps the capturable batch at
+        # ``max_num_seqs // (1 + K)`` (16 for K=3, 64 seqs) and makes any
+        # bigger capture size fail at bind; scale by the verify row factor so
+        # a capture size of ``max_num_seqs`` fits. Cost is negligible
+        # (64 seqs x 4 rows x 4 groups x 128 regions x 4B = 0.5 MB).
+        self._decode_logits_row_factor = (
+            1 + self.num_speculative_tokens
+            if self.num_speculative_tokens > 0
+            else 1
+        )
         self._get_dsa_tensor_buffer_at_least(
             "sparse_decode_logits",
-            (self.num_kv_groups * decode_rows, self._max_regions),
+            (
+                self.num_kv_groups * self.max_num_seqs * self._decode_logits_row_factor,
+                self._max_regions,
+            ),
             device=device,
             dtype=torch.float32,
         )
@@ -1229,6 +1343,11 @@ class AscendStep5DSAImpl(AttentionImplBase[AscendStep5DSAMetadata]):
             region_block_size=int(summary_cache.region_block_size),
             page_size=int(summary_cache.page_size),
         )
+        # 910B2C workaround（10-16 修复）：deferred flush 释放 active slot，
+        # 下面的 verify stage 会 CAS 申请同一池的 slot；NPU 调度器可让同流
+        # back-to-back kernel 并发，必须在 hand-off 处排序，否则出现
+        # vector-core-timeout 挂死（_assert_csa_allocation_success）。
+        _sync_host_ordering()
         # 2) Stage the verify rows (decode segment leads the batch).
         nv = int(md.num_decode_tokens)
         csa_verify_stage_update(
@@ -1256,6 +1375,9 @@ class AscendStep5DSAImpl(AttentionImplBase[AscendStep5DSAMetadata]):
         #    (prefill requests own private pages; their
         #    regions never collide with the verify requests' regions).
         if md.num_prefills > 0:
+            # 910B2C workaround（10-16 修复）：prefill fold 也从同一 active-slot
+            # 池 CAS 申请；与上面的 verify stage 之间必须排序。
+            _sync_host_ordering()
             prefill_rows = int(md.num_actual_tokens) - nv
             if not self.use_runner_prefill_slots:
                 self._update_prefill_default(summary_cache, layout, index_k, index_z,
@@ -1301,6 +1423,7 @@ class AscendStep5DSAImpl(AttentionImplBase[AscendStep5DSAMetadata]):
         width: int,
         logits_name: str,
         use_pool: bool,
+        seg_rows: int | None = None,
     ) -> torch.Tensor:
         """Region selection via the Triton indexer (parity-pinned, 910B).
 
@@ -1312,6 +1435,10 @@ class AscendStep5DSAImpl(AttentionImplBase[AscendStep5DSAMetadata]):
         logical region ids, ``-1`` tail padding, current region NOT included
         (the aclnn GBSA op appends/truncates it downstream).
         """
+        # 910B2C workaround（10-16/10-22 修复）：summary cache update 写出
+        # mean_cache，indexer scoring 立刻消费；同流 back-to-back kernel 可并发，
+        # 必须在 producer→consumer 处排序（capture 期录 event，eager 期 hard sync）。
+        _sync_host_ordering()
         groups = self.num_kv_groups
         rows = int(index_q.shape[0])
         if use_pool:
@@ -1342,7 +1469,18 @@ class AscendStep5DSAImpl(AttentionImplBase[AscendStep5DSAMetadata]):
             token_to_req,
             out=logits,
             summaries_per_page=int(summary_cache.summaries_per_page),
+            # S1（10-22 修复）：decode/verify 的 logits 在 ACL graph 回放里可能丢
+            # store mask → MTE invalid GM，需要把越界行/列钳回缓冲区内；prefill
+            # 不走图（eager），必须用原始写法，否则该 kernel 的批量 store 路径
+            # 失效（实测 bs16 prefill 14360→6164 TPS）。
+            clamp_rows=use_pool,
+            # S5-indexer：每个请求贡献的行数（MTP verify = 1+K）。kernel 用它判断
+            # segment 是否 tile 对齐，从而走无 mask 的仿射 store。
+            seg_rows=seg_rows,
         )
+        # S1: logits producer → topk consumer must survive graph replay.
+        if use_pool:
+            _capture_event_barrier()
         # Visible region count per row = current region id = pos // region_size;
         # logits rows are group-major (g*rows+t) -> repeat lengths per group.
         lengths = (q_positions[:rows] // self.region_size).to(torch.int32)
@@ -1377,6 +1515,9 @@ class AscendStep5DSAImpl(AttentionImplBase[AscendStep5DSAMetadata]):
             )
         n = md.num_decodes
         groups = self.num_kv_groups
+        # S5 `SHARE_STEP_TENSORS`：与层无关的**形状相关**张量由 builder 缓存共享
+        # （token_to_req / cu_seq_lens）；数据相关的 seq_lens_i32 / positions 仍在这里
+        # 从本步的 seq_lens 派生（在图内，回放每次重算，地址无忧）。
         seq_lens_i32 = d.seq_lens.to(torch.int32)
         # Region selection via Triton indexer (parity-pinned, 910B). The
         # aclnn IndexerRegionScore spins forever on 910B (AICore event ring),
@@ -1386,23 +1527,33 @@ class AscendStep5DSAImpl(AttentionImplBase[AscendStep5DSAMetadata]):
         # contract: ids [G*n, topk] int32 ascending logical region ids, -1
         # tail padding, current region NOT included (the aclnn GBSA op
         # appends/truncates it downstream).
-        cu_seq_lens = torch.arange(
-            n + 1, device=index_q.device, dtype=torch.int32
+        cu_seq_lens = (
+            d.cu_seq_lens_i32
+            if d.cu_seq_lens_i32 is not None
+            else torch.arange(n + 1, device=index_q.device, dtype=torch.int32)
         )
+        # 同一个张量供 indexer 的 q_positions 和 GBSA 的 positions（旧代码把
+        # `seq_lens_i32 - 1` 算了两遍，值逐位相同；两者都只读）。
         positions = seq_lens_i32 - 1
         ids = self._triton_indexer_ids(
             summary_cache=summary_cache,
             index_q=index_q[:n],
             weights=weights[:n],
             block_table=d.block_table,
-            token_to_req=torch.arange(
-                n, device=index_q.device, dtype=torch.int32
+            token_to_req=(
+                d.token_to_req
+                if d.token_to_req is not None
+                else torch.arange(n, device=index_q.device, dtype=torch.int32)
             ),
-            q_positions=seq_lens_i32 - 1,
+            q_positions=positions,
             width=self._max_regions,
             logits_name="sparse_decode_logits",
             use_pool=True,
+            # 单 token decode：每个请求 1 行（S5 无 mask store 只覆盖 verify 路径）
+            seg_rows=1,
         )
+        # S1: region ids producer → aclnn GBSA consumer dependency edge.
+        _capture_event_barrier()
         out = gbsa_sparse_attention(
             query,
             key_cache,
@@ -1482,7 +1633,9 @@ class AscendStep5DSAImpl(AttentionImplBase[AscendStep5DSAMetadata]):
             weights=weights[:total_tokens],
             block_table=decode_md.block_table[:num_decodes],
             token_to_req=(
-                torch.arange(
+                decode_md.token_to_req
+                if decode_md.token_to_req is not None
+                else torch.arange(
                     total_tokens, device=index_q.device, dtype=torch.int32
                 )
                 // query_len
@@ -1491,7 +1644,11 @@ class AscendStep5DSAImpl(AttentionImplBase[AscendStep5DSAMetadata]):
             width=self._max_regions,
             logits_name="sparse_decode_logits",
             use_pool=True,
+            # MTP verify：每个请求恰好 1+K 行（S5 tile 对齐判据）
+            seg_rows=query_len,
         )
+        # S1: verify region ids producer → aclnn GBSA consumer dependency edge.
+        _capture_event_barrier()
         out = gbsa_sparse_attention(
             query,
             key_cache,
@@ -1682,10 +1839,21 @@ class AscendStep5DSAImpl(AttentionImplBase[AscendStep5DSAMetadata]):
             )
         # The decode/prefill impls above write only the live rows
         # [0, num_tokens).  Rows past that come from a padded token batch
-        # (sequence-parallel / DSA-CP / DP padding) and stay allocator garbage
-        # (often NaN) in the caller's torch.empty buffer.  Those rows are
-        # sliced off downstream, so zeroing is numerically neutral for valid
-        # tokens, and it keeps NaN out of the fused MM + all-reduce path.
-        if num_tokens < output.shape[0]:
+        # (the compiled prefill graph is padded to 16384 rows) and stay
+        # allocator garbage (often NaN) in the caller's torch.empty buffer.
+        # Those rows are sliced off downstream, so zeroing is numerically
+        # neutral for valid tokens, and it keeps NaN out of the fused
+        # MM + all-reduce path (VLLM_ASCEND_MM_ALL_REDUCE_FUSION=1).
+        #
+        # Gate it on the MMAR fusion: that fused kernel is the only consumer
+        # that can propagate NaN from the padded rows.  Measured on this stack
+        # (bs16 decode), zeroing unconditionally while MMAR is off moved the
+        # mean acceptance length 2.90 -> 2.58 in two independent runs
+        # (m4_rope / m4b_ropeoff), so it must stay off in the default
+        # (non-MMAR) configuration.
+        if (
+            num_tokens < output.shape[0]
+            and os.environ.get("VLLM_ASCEND_MM_ALL_REDUCE_FUSION", "0") == "1"
+        ):
             output[num_tokens:].zero_()
         return output

@@ -33,41 +33,61 @@ function's only call site is driver.py:186 ``_make_launcher_stub_path``
 (same-module call); compiler.py only from-imports NPUUtils, so a module
 attribute setattr is sufficient. Patching at patch/platform/__init__.py
 top-level import happens before any triton kernel compile (H-1).
+
+2026-11-23 (3.2.2 A/B, 我们的树): 3.2.2 上服务能起、图捕获 6/6 正常，但**第一个
+真实请求必挂**（eager prefill 的 4 个 PP0 rank 全部 AIV 自旋 →
+``507034 vector core timeout``，dump 里所有核停在同一 PC）。判别实验：
+
+* eager + ``ASCEND_LAUNCH_BLOCKING=1``（同步发射）⇒ 2/2 正确；
+* eager 去掉 blocking（恢复 taskqueue 异步发射）⇒ 同样挂；
+* 因此与 kernel 语义无关，是 **launcher 的 syncBlockLock 生命周期**问题。
+
+两处修复（都在生成的 launcher 源码里）：
+
+1. **lock init 改 stream 异步**：原版非捕获期用 host 同步 ``rtMemcpy`` 初始化
+   lock，taskqueue 异步发射下它不保证落在 kernel 要发射的那个 ``stream`` 上
+   → kernel 读到未初始化/上一发残留的 lock（参与者计数错误）→ 自旋。
+   改为 ``aclrtMemsetAsync(ptr, size, 0, size, stream)``（实测所有 kernel 的
+   ``lock_init_val == 0``；非 0 时仍走原 rtMemcpy 兜底）。
+2. **每 launcher 一把常驻 lock**：原版 launch 返回即 ``release_npu_tensor_handle``，
+   设备端尚未执行时这块内存就可能被下一个 kernel 的 lock 复用；捕获期更早的
+   版本还按 size 跨 kernel 共享同一把。改为每个 launcher 首次分配后永久保留
+   （与 3.6 侧 ``/data/lyq_pypto/triton36_capfix`` 的 keepalive 同构），捕获期
+   复用这把 warmup 期分配到的 lock 并照旧录 in-graph reset。
+
+回退：``VLLM_STEP5_TRITON_CAPTURE_PATCH=0``（会在 3.2.2 上重新出现该挂死）。
 """
 
 import os
 
 from triton.backends.ascend import driver as _npu_driver
 
-# [22_dev_step5 2026-11-13] 版本守卫：本补丁替换 3.2.x 的
-# ``generate_npu_wrapper_src``，3.6.0 起该函数被 ``make_launcher`` 取代。
-# 在 3.6.0 环境下挂载本补丁在语义上无意义（目标不存在，且下面的
-# driver/utils import 也可能随版本漂移），故直接跳过，由
-# patch/platform/__init__.py 的 _patch_step5_triton_capture() 派发到 3.6.0 版。
-if not hasattr(_npu_driver, "generate_npu_wrapper_src"):
-    import logging as _logging
+# triton-ascend 3.6 起 launcher 模板搬进了 ``make_launcher``（不再有
+# ``generate_npu_wrapper_src``），图捕获修复改由 site-packages 侧的
+# ``/data/lyq_pypto/triton36_capfix`` overlay 提供。所以本模块只在 3.2.x 上
+# 生效，3.6 下整体 no-op —— 起服脚本不需要按版本分叉（用户原则：中性移植
+# 默认开，``VLLM_STEP5_TRITON_CAPTURE_PATCH=0`` 回退）。
+_STEP5_CAPTURE_TEMPLATE_PRESENT = hasattr(_npu_driver, "generate_npu_wrapper_src")
 
-    _logging.getLogger(__name__).warning(
-        "patch_triton_capture_32x: triton.backends.ascend.driver has no "
-        "generate_npu_wrapper_src (triton-ascend >=3.6?) — patch skipped"
+if _STEP5_CAPTURE_TEMPLATE_PRESENT:
+    from triton.backends.ascend.driver import (  # noqa: F401
+        NPUUtils,
+        extract_device_print_code_from_cann,
+        generate_npu_header_src,
     )
-    _SKIP = True
+    from triton.backends.ascend.utils import (  # noqa: F401
+        _is_auto_map_parallel_blocks_enabled,
+        convert_sigtype_to_int,
+        force_disable_ffts,
+        get_ascend_arch_from_env,
+        get_backend_func,
+        is_ffts_supported,
+    )
 else:
-    _SKIP = False
-
-from triton.backends.ascend.driver import (
-    NPUUtils,
-    extract_device_print_code_from_cann,
-    generate_npu_header_src,
-)
-from triton.backends.ascend.utils import (
-    _is_auto_map_parallel_blocks_enabled,
-    convert_sigtype_to_int,
-    force_disable_ffts,
-    get_ascend_arch_from_env,
-    get_backend_func,
-    is_ffts_supported,
-)
+    NPUUtils = extract_device_print_code_from_cann = generate_npu_header_src = None
+    _is_auto_map_parallel_blocks_enabled = convert_sigtype_to_int = None
+    force_disable_ffts = get_ascend_arch_from_env = None
+    get_backend_func = is_ffts_supported = None
 
 def generate_npu_wrapper_src(constants, signature, metadata):
     import os
@@ -220,12 +240,12 @@ def generate_npu_wrapper_src(constants, signature, metadata):
     // recorded reset onto a capture-side address faults at replay as an SDMA
     // task exception). Then record a device-side memset reset into the graph so
     // every replay starts from the lock init value.
-    {{
-      std::lock_guard<std::mutex> probe_lock_guard(probe_cache_mu);
-      auto probe_lock_it = probe_lock_cache.find(syncBlockLockSize);
-      if (probe_lock_it != probe_lock_cache.end()) {{
-        syncBlockLock_ptr = probe_lock_it->second;
-      }}
+    // [step5 lock keepalive] 不再按 size 跨 kernel 共享 warmup 缓存：上面已为
+    // 每个 launcher 保留了自己的一把 lock（warmup 期分配），这里直接对这把自己的
+    // lock 录 in-graph reset。共享一把 lock 会在两个 kernel 并发时互相覆盖参与者
+    // 计数（910B2C 实测 AIV 自旋）。
+    if (step5_retained_sync_lock == nullptr) {{
+      fprintf(stderr, "[TRITON_STEP5_LOCK] %s lock not retained before capture\\n", kernelName);
     }}
     if ({lock_init_value} == 0) {{
       ret = aclrtMemsetAsync(syncBlockLock_ptr, syncBlockLockSize, 0, syncBlockLockSize, stream);
@@ -249,6 +269,19 @@ def generate_npu_wrapper_src(constants, signature, metadata):
         return {'ret' if enable_taskqueue else ''};
       }}
     }}
+}} else if ({lock_init_value} == 0) {{
+    // [step5 lock init async] 非捕获期同样走 stream 异步 memset：taskqueue 异步
+    // 发射时 host 同步 rtMemcpy 会插队到尚未提交的 kernel 之前，改掉上一发
+    // kernel 的 lock 参与者计数 → AIV 自旋（910B2C 实测首发 prefill 即挂）。
+    ret = aclrtMemsetAsync(syncBlockLock_ptr, syncBlockLockSize, 0, syncBlockLockSize, stream);
+    if (ret != RT_ERROR_NONE) {{
+      fprintf(stderr, "[TRITON_STEP5_LOCK] %s aclrtMemsetAsync lock init failed rc=%d\\n", kernelName, (int)ret);
+      return {'ret' if enable_taskqueue else ''};
+    }}
+    if (!capture_probe_in_capture && syncBlockLock_ptr) {{
+      std::lock_guard<std::mutex> probe_lock_guard(probe_cache_mu);
+      probe_lock_cache[syncBlockLockSize] = syncBlockLock_ptr;
+    }}
 }} else {{
     std::vector<int64_t> lockInitData({lock_num}, {lock_init_value});
     ret = rtMemcpy(
@@ -258,10 +291,6 @@ def generate_npu_wrapper_src(constants, signature, metadata):
     );
     if (ret != RT_ERROR_NONE) {{
       return {'ret' if enable_taskqueue else ''};
-    }}
-    if (!capture_probe_in_capture && syncBlockLock_ptr) {{
-      std::lock_guard<std::mutex> probe_lock_guard(probe_cache_mu);
-      probe_lock_cache[syncBlockLockSize] = syncBlockLock_ptr;
     }}
 }}'''
     else:
@@ -701,19 +730,47 @@ void triton_launch_kernel(
     uint16_t ModuleId = 0;
     {f'''
     uint64_t syncBlockLockSize = {lock_num} * sizeof(int64_t);
-    {get_backend_func("allocate_sync_block_lock", "syncBlockLockSize", "stream")}
-    std::shared_ptr<void> syncBlockLock_handle_guard(syncBlockLock_handle, release_npu_tensor_handle);
+    static void *step5_retained_sync_lock = nullptr;
+    static uint64_t step5_retained_sync_lock_size = 0;
+    if (step5_retained_sync_lock != nullptr && step5_retained_sync_lock_size == syncBlockLockSize) {{
+      syncBlockLock_ptr = step5_retained_sync_lock;
+    }} else {{
+      {get_backend_func("allocate_sync_block_lock", "syncBlockLockSize", "stream")}
+      // [step5 lock keepalive] 3.2.x 原版在 launcher 返回时立刻 release handle。
+      // taskqueue 默认开启（g_async_launch 异步发射）时设备端还没执行，同一块
+      // 内存会被下一个 kernel 的 lock 复用 → 参与者计数被覆盖 → AIV 自旋
+      // （910B2C 实测：首个 prefill 即 507034 vector core timeout）。
+      // 这里改为「每个 launcher 首次分配后永久保留、每 kernel 一把」，捕获期也
+      // 复用这把 warmup 期分配到的 lock（不在 capture 窗口内分配），与 3.6 侧
+      // triton36_capfix 的 keepalive 修法同构。
+      if (syncBlockLock_ptr) {{
+        step5_retained_sync_lock = syncBlockLock_ptr;
+        step5_retained_sync_lock_size = syncBlockLockSize;
+      }}
+    }}
     if (!syncBlockLock_ptr) {{
       {alloc_success_code if enable_taskqueue else sync_lock_fail_code}
     }}
-    std::vector<int64_t> lockInitData({lock_num}, {lock_init_value});
-    ret = rtMemcpy(
-        syncBlockLock_ptr, syncBlockLockSize,
-        reinterpret_cast<void *>(lockInitData.data()), syncBlockLockSize,
-        RT_MEMCPY_HOST_TO_DEVICE
-    );
-    if (ret != RT_ERROR_NONE) {{
-      return {'ret' if enable_taskqueue else ''};
+    if ({lock_init_value} == 0) {{
+      // [step5 lock init async] taskqueue 异步发射下，host 同步 rtMemcpy 不在
+      // stream 序里，会插队到尚未提交的 kernel 之前 → 改掉上一发 kernel 的
+      // 参与者计数 → AIV 自旋。改用 stream 上的异步 memset，保证先于本 kernel、
+      // 晚于此前所有 enqueue。
+      ret = aclrtMemsetAsync(syncBlockLock_ptr, syncBlockLockSize, 0, syncBlockLockSize, stream);
+      if (ret != RT_ERROR_NONE) {{
+        fprintf(stderr, "[TRITON_STEP5_LOCK] %s aclrtMemsetAsync lock init failed rc=%d\\n", kernelName, (int)ret);
+        return {'ret' if enable_taskqueue else ''};
+      }}
+    }} else {{
+      std::vector<int64_t> lockInitData({lock_num}, {lock_init_value});
+      ret = rtMemcpy(
+          syncBlockLock_ptr, syncBlockLockSize,
+          reinterpret_cast<void *>(lockInitData.data()), syncBlockLockSize,
+          RT_MEMCPY_HOST_TO_DEVICE
+      );
+      if (ret != RT_ERROR_NONE) {{
+        return {'ret' if enable_taskqueue else ''};
+      }}
     }}
     ''' if lock_num > 0 else ''}
     {'if (ret != RT_ERROR_NONE) return ret;' if (workspace_size > 0 and enable_taskqueue) else 'if (ret != RT_ERROR_NONE) return;' if (workspace_size > 0 and not enable_taskqueue) else ''}
@@ -801,8 +858,24 @@ static void _launch(const char* kernelName, const void* func, rtStream_t stream,
     uint16_t ModuleId = 0;
     {f'''
     uint64_t syncBlockLockSize = {lock_num} * sizeof(int64_t);
-    {get_backend_func("allocate_sync_block_lock", "syncBlockLockSize", "stream")}
-    std::shared_ptr<void> syncBlockLock_handle_guard(syncBlockLock_handle, release_npu_tensor_handle);
+    static void *step5_retained_sync_lock = nullptr;
+    static uint64_t step5_retained_sync_lock_size = 0;
+    if (step5_retained_sync_lock != nullptr && step5_retained_sync_lock_size == syncBlockLockSize) {{
+      syncBlockLock_ptr = step5_retained_sync_lock;
+    }} else {{
+      {get_backend_func("allocate_sync_block_lock", "syncBlockLockSize", "stream")}
+      // [step5 lock keepalive] 3.2.x 原版在 launcher 返回时立刻 release handle。
+      // taskqueue 默认开启（g_async_launch 异步发射）时设备端还没执行，同一块
+      // 内存会被下一个 kernel 的 lock 复用 → 参与者计数被覆盖 → AIV 自旋
+      // （910B2C 实测：首个 prefill 即 507034 vector core timeout）。
+      // 这里改为「每个 launcher 首次分配后永久保留、每 kernel 一把」，捕获期也
+      // 复用这把 warmup 期分配到的 lock（不在 capture 窗口内分配），与 3.6 侧
+      // triton36_capfix 的 keepalive 修法同构。
+      if (syncBlockLock_ptr) {{
+        step5_retained_sync_lock = syncBlockLock_ptr;
+        step5_retained_sync_lock_size = syncBlockLockSize;
+      }}
+    }}
     if (!syncBlockLock_ptr) {{
       {alloc_success_code if enable_taskqueue else sync_lock_fail_code}
     }}
@@ -966,8 +1039,12 @@ def _apply_patch() -> None:
     triton kernel compile). See module docstring for call-site closure."""
     import sys
 
-    if _SKIP:
-        # 非 3.2.x 环境：目标函数不存在，挂载无意义（见文件头版本守卫）。
+    if not _STEP5_CAPTURE_TEMPLATE_PRESENT:
+        # triton-ascend >= 3.6：launcher 走 make_launcher + triton36_capfix overlay。
+        return
+    if os.getenv("VLLM_STEP5_TRITON_CAPTURE_PATCH", "1") == "0":
+        print("[TRITON_CAPTURE_UPPICK] disabled by "
+              "VLLM_STEP5_TRITON_CAPTURE_PATCH=0", file=sys.stderr, flush=True)
         return
 
     # 实例 1：常规 import 实例（sys.modules key = triton.backends.ascend.driver）。

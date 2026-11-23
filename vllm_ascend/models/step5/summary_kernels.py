@@ -32,9 +32,8 @@ import torch
 import triton
 import triton.language as tl
 
-from vllm_ascend.models.step5.dsa_kernels import _is_910b, _sync_host_ordering
-from vllm_ascend.worker.step5_csa_slot_manager import CSAMetadata
 from vllm_ascend.models.step5.dsa_kernels import _sync_host_ordering
+from vllm_ascend.worker.step5_csa_slot_manager import CSAMetadata
 
 # Reuse the upstream Triton layout builder unchanged: it is device-agnostic
 # (pure Triton + torch) and bit-exact with the reference computation.
@@ -982,18 +981,10 @@ def csa_compact_prefill_update_default(
             num_warps=4,
             STORE_BF16=mean_cache.dtype is torch.bfloat16,
         )
-        # [22_dev_step5 2026-11-13 迁移自 exp_dev] 910B race #1 屏障：
-        # 两次 pass 共享 active-slot 池——complete pass 释放 slot，incomplete
-        # pass 分配 slot。910B 的 NPU 调度器会并发执行同 stream 连续内核，
-        # 使 pass2 在 pass1 释放完成前启动 → 向量核挂死（507034，16/16 rank，
-        # aivec 签名 +0x400）。exp_dev 于 2026-10-23 修复（06_prefill_perf
-        # 实验3），并已把三态屏障收敛进 dsa_kernels._sync_host_ordering。
-        # 注意：裸的同 stream event 对**无效**（exp_dev 实测仍以相同签名挂死），
-        # 必须走 _sync_host_ordering（capture→录事件 / host 执行→硬设备同步）。
-        # （rebase 2026-11-16：门控保留 _is_910b()——910B 上 mean_cache 必为
-        # bf16，与 322 线 `mean_cache.dtype is bfloat16` 门控等价）
-        if _is_910b():
-            _sync_host_ordering()
+        # SG-STEP5（10-22/f8b 修复）：complete→incomplete 两个 pass 共享 active-slot
+        # 状态，上一 pass 释放的 slot 会被下一 pass 复用；910B2C 同流任务可并发，
+        # 必须排序（capture 期用 event barrier，eager 期 hard sync）。
+        _sync_host_ordering()
 
 
 # ---------------------------------------------------------------------------

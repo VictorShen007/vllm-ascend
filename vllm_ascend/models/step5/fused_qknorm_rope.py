@@ -29,8 +29,36 @@ import triton.language as tl
 
 
 HEAD_DIM: int = 192
+
+_CAPTURE_BARRIER_EVENT_KEEPALIVE: list = []
 EPS: float = 1e-5
 NORM_WEIGHT_BIAS: float = 1.0
+
+
+def _capture_event_barrier() -> None:
+    """SG-STEP5（10-22 修复，从我们 60ms 树移植）：capture-only device barrier。
+
+    positions cast / x_cat cat+copy 等 host 侧 prep 与 fused kernel 之间在
+    ACLGraph 里没有依赖边（host synchronize 录不进图）；910B2C 同流任务可并发，
+    回放时 kernel 会读到未写完的 positions。capture 期用 Event.record+wait
+    把依赖录成图内 EVENT_RECORD/EVENT_WAIT；eager 期 no-op。
+
+    11-17：event 必须保活到图销毁 —— 图内的 EVENT_RECORD/EVENT_WAIT 引用的是
+    host Event 对象；用完即弃会让 event 被销毁/回收，回放时 wait 永远等不到。
+    """
+    if os.environ.get("VLLM_STEP5_CAPTURE_STAGE_EVENT", "1") != "1":
+        return
+    try:
+        from vllm.forward_context import get_forward_context
+
+        if not getattr(get_forward_context(), "capturing", False):
+            return
+    except Exception:
+        return
+    ev = torch.npu.Event()
+    _CAPTURE_BARRIER_EVENT_KEEPALIVE.append(ev)  # 保活（见 docstring）
+    ev.record()
+    torch.npu.current_stream().wait_event(ev)
 
 
 @triton.autotune(
@@ -385,13 +413,19 @@ def _norm_rope_tile_npu_chunk(
         result_tail = result_tail + b_hd
 
     if CH == 1:
-        xrow = tok_abs * stride_x_token + head_off + head * head_dim + seg_base
+        # SG-STEP5（10-22 修复）：clamp 行地址，即使后端丢掉 load mask 也不会
+        # 形成越界地址；tl.where 把 masked lane 的读值确定性归零。
+        tok_safe = tl.minimum(tok_abs, tl.maximum(tokens - 1, 0))
+        xrow = tok_safe * stride_x_token + head_off + head * head_dim + seg_base
+        row_ok2 = row_ok[:, None] & half_ok[None, :]
         real_raw = tl.load(
             x_ptr + xrow[:, None] + half[None, :],
-            mask=row_ok[:, None] & half_ok[None, :], other=0.0).to(tl.float32)
+            mask=row_ok2, other=0.0).to(tl.float32)
+        real_raw = tl.where(row_ok2, real_raw, 0.0)
         imag_raw = tl.load(
             x_ptr + xrow[:, None] + rotary_dim + half[None, :],
-            mask=row_ok[:, None] & half_ok[None, :], other=0.0).to(tl.float32)
+            mask=row_ok2, other=0.0).to(tl.float32)
+        imag_raw = tl.where(row_ok2, imag_raw, 0.0)
     else:
         real_raw = extension.extract_slice(values, [0, 0], [ROWS_PER_PROGRAM * CH, BLOCK_R], [1, 1])
         imag_raw = extension.extract_slice(values, [0, rotary_dim], [ROWS_PER_PROGRAM * CH, BLOCK_R], [1, 1])
@@ -474,7 +508,12 @@ def _norm_rope_tile_npu(
     else:
         b_hd = tl.zeros((1, head_dim), dtype=tl.float32)
 
-    position = tl.load(positions_ptr + token_idx, mask=token_ok, other=0).to(tl.int32)
+    # SG-STEP5: clamp the address so masked-off lanes can never point past the
+    # positions tensor even if the 910B2C backend drops the mask on this vector
+    # load (known miscompile class); tl.where keeps the value deterministic.
+    tok_ld = tl.minimum(token_idx, tl.maximum(tokens - 1, 0))
+    position = tl.load(positions_ptr + tok_ld).to(tl.int32)
+    position = tl.where(token_ok, position, 0)
     cos_t = tl.load(
         cos_ptr + position[:, None] * stride_cos + half[None, :],
         mask=token_ok[:, None] & half_ok[None, :],
@@ -511,7 +550,13 @@ def _norm_rope_tile_npu(
 @triton.autotune(
     configs=[
         triton.Config({"ROWS_PER_PROGRAM_Q": q, "ROWS_PER_PROGRAM_KZ": kv})
-        for q, kv in ((1, 2), (1, 4), (1, 8), (1, 16), (2, 2), (2, 4), (2, 8), (2, 16), (2, 32), (4, 16), (4, 32))
+        # SG-STEP5（10-22 修复，f8b 验证配方）：只保留一个 config。
+        #  * ROWS_PER_PROGRAM_Q=4 的 (4,16)/(4,32) 会撑爆 UB，bishengir
+        #    hivm-plan-memory 失败 → "Vector core execution timed out"/507034；
+        #  * 其余 config 在 ACL-graph capture 内首次编译时，autotune 的
+        #    do_bench / empty-cache 会同步 → 107027 全 rank 挂死（10-22 f8b 轮1）。
+        #  只保留 1 个 config 时 autotuner 直接使用，跳过 _batch_bench。
+        for q, kv in ((2, 16),)
     ],
     key=["M_q", "M_k", "head_dim", "rotary_dim"],
 )
@@ -693,9 +738,24 @@ def _fused_indexer_qkz_norm_rope_impl(
             f"index_k and index_z must have shape ({tokens}, {num_k_heads * head_dim}), "
             f"got {tuple(index_k.shape)} and {tuple(index_z.shape)}"
         )
-    out_q = torch.empty((tokens, num_q_heads * head_dim), device=index_q.device, dtype=index_q.dtype)
-    out_k = torch.empty((tokens, num_k_heads * head_dim), device=index_q.device, dtype=index_q.dtype)
-    out_z = torch.empty((tokens, num_k_heads * head_dim), device=index_q.device, dtype=index_q.dtype)
+    # SG-STEP5（10-22 修复）：输出多留 16 行 guard，吸收 kernel 对尾 tile 的
+    # 越界读写（910B2C 图回放下可能丢 mask）；调用方仍拿到 [tokens, width] 视图。
+    _store_row_pad = 16
+    out_q = torch.empty(
+        (tokens + _store_row_pad, num_q_heads * head_dim),
+        device=index_q.device,
+        dtype=index_q.dtype,
+    )
+    out_k = torch.empty(
+        (tokens + _store_row_pad, num_k_heads * head_dim),
+        device=index_k.device,
+        dtype=index_k.dtype,
+    )
+    out_z = torch.empty(
+        (tokens + _store_row_pad, num_k_heads * head_dim),
+        device=index_z.device,
+        dtype=index_z.dtype,
+    )
 
     m_q = tokens * num_q_heads
     m_k = tokens * num_k_heads
@@ -709,6 +769,9 @@ def _fused_indexer_qkz_norm_rope_impl(
             _npu_vec_core_num(),
         ),
     )
+    # SG-STEP5（10-22 修复）：host prep（positions cast）→ fused kernel 的
+    # 图内依赖边；capture 期用 event barrier 录进图。
+    _capture_event_barrier()
     _indexer_qkz_norm_rope_kernel[grid](
         index_q,
         index_k,
@@ -751,7 +814,7 @@ def _fused_indexer_qkz_norm_rope_impl(
         N_FULL_K=num_k_heads // hc_k,
         REM_K=num_k_heads % hc_k,
     )
-    return out_q, out_k, out_z
+    return out_q[:tokens], out_k[:tokens], out_z[:tokens]
 
 
 def _fused_indexer_qkz_norm_rope_fake(
