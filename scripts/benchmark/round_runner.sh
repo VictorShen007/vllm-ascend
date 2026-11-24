@@ -40,6 +40,15 @@ echo "[round:$TAG] correctness n=16"
 "$STEP5_VENV/bin/python" -I "$STEP5_REPO_ROOT/scripts/accuracy/cap_check.py" \
   --port "$STEP5_BENCH_PORT" --n 16 --tokens 32 2>&1 | grep -E "^\[check\]"
 
+# 长输出 smoke（默认 >=2K token）：cap_check 的 32 token 测不出 token 通道 /
+# PP 交接类退化（逐 token 重复、永不 stop）。LONG_SMOKE=0 跳过。
+if [ "${LONG_SMOKE:-1}" != "0" ]; then
+  echo "[round:$TAG] long smoke n=16 tokens>=${LONG_SMOKE_TOKENS:-2048}"
+  "$STEP5_VENV/bin/python" -I "$STEP5_REPO_ROOT/scripts/accuracy/long_smoke.py" \
+    --port "$STEP5_BENCH_PORT" --n 16 --tokens "${LONG_SMOKE_TOKENS:-2048}" \
+    2>&1 | grep -E "^(BAD|\[long_smoke\])"
+fi
+
 echo "[round:$TAG] full bench"
 cd /tmp && PORT="$STEP5_BENCH_PORT" MODEL="$STEP5_SERVED_NAME" \
   CONFIG="$STEP5_HF_CONFIG" KV="$KV" MAXLEN=${MAXLEN:-131072} \

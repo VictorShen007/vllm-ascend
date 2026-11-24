@@ -37,40 +37,69 @@ finishes the request's previous step exactly when pp0 starts the next one) the
 reader silently reused the previous entry -- the model then consumed the same
 token twice (" Beijing Beijing.", phrase-level repeats, run-to-run variance).
 
-v2 consumes the per-request token stream **in order**:
+v2 consumed the per-request token stream **in order** (``seq`` > last consumed).
+That silently shifted the whole stream by one chunk whenever a step could not
+be patched (the reader waited out its budget, or the flush was skipped): every
+later chunk then re-fed the previous chunk's tokens -- printed as every token
+twice (``need need solve solve``) on long generations (2026-11-24).
+
+v3 keys the entries on a per-request **decode-chunk counter** instead:
 
 * the writer publishes one row per request *that actually sampled this step*
   (rows whose sample was discarded -- chunked-prefill-in-progress -- publish
-  nothing), tagged with a monotonic ``seq``;
-* the reader keeps a per-request ``last_seq`` and takes the oldest entry with a
-  larger ``seq``; if none is visible yet it **waits** (bounded) for the writer,
-  because that token is a true pipeline dependency -- batch ``b`` cannot run
-  before step ``b - pp_size`` sampled it;
-* the wait happens inside ``_prepare_input_ids`` (after all CPU-side metadata
-  preparation, right before the input-id scatter) so the rest of the host
-  preparation still overlaps with the previous forward;
-* fallback order when the ring has nothing: scheduler payload token
-  (``scheduled_cached_reqs.new_token_ids[-1]``) -> the worker's own token
-  stream.  Every fallback is logged when tracing is on.
+  nothing), tagged with a 0-based chunk index it bumps once per sampled chunk
+  (the prefill step that samples the first output token publishes chunk 0);
+* the reader bumps its own counter once per scheduled decode chunk (at plan
+  time, whether or not that chunk can be patched) and asks for that index, so
+  a missed chunk cannot shift the stream: the next chunk simply asks for its
+  own index.  The scheduler counters (``num_output_tokens``) cannot be used as
+  the key: under async scheduling they carry optimistic placeholders and do not
+  track the accepted-token count.  Both sides reset the counter for resumed
+  requests;
+* if the entry is not visible yet the reader **waits** (bounded) for the
+  writer, because that token is a true pipeline dependency -- batch ``b``
+  cannot run before step ``b - pp_size`` sampled it;
+* the wait happens right before the input-id scatter (``_calc_spec_decode_metadata``
+  / ``_model_forward``) so the rest of the host preparation still overlaps with
+  the previous forward;
+* only a dead publisher can make the reader fall back to the scheduler payload
+  (which carries ``-1`` draft placeholders under async scheduling); every
+  fallback is logged.
 
 The reader only handles rows that are true decode rows of the current batch
 (past prefill, at least one output placeholder): prefill chunks keep their
 prompt payload and are never overwritten.
 
 Layout (little endian): header 32B ``seq(i64) step(i64) n(i64) k(i64)``
-then ``ROWS`` entries of ``4 int32`` (sample + up to 3 drafts) and a crc32 of
-the request id at +16.  ``seq`` is written last, so a reader never sees a
-half-written step.
+then ``ROWS`` entries of ``4 int32`` (sample + up to 3 drafts), a crc32 of the
+request id at +16 and the per-request chunk index at +20.  ``seq`` is written
+last, so a reader never sees a half-written step.
 
-Activation: ``VLLM_STEP5_PP_SHM`` (**default 1** on this tree; ``=0`` restores
-the upstream payload path and also reverts the queue-depth overrides).  Pair it
-with the same scheduler/engine knobs as the device path:
-``VLLM_STEP5_MAX_CONCURRENT_BATCHES`` (default 5; 0 = upstream) and
-``VLLM_STEP5_MQ_MAX_CHUNKS`` (default 16; 0 = upstream 10)
+Activation: ``VLLM_STEP5_PP_SHM`` (**default 0** on this tree; ``=1`` enables
+the ring and also the queue-depth overrides below).
+
+Known limitation (2026-11-24, open): the ITL gain of this path needs the engine
+to run *ahead* of the last stage's outputs (``VLLM_STEP5_MAX_CONCURRENT_BATCHES``
+> pp_size).  Under the 3.2.2 line that run-ahead is numerically unsound with
+MTP: the non-last ranks never get ``valid_sampled_token_count_gpu`` (only the
+sampler rank does), so ``update_num_computed_tokens_for_batch_change`` corrects
+positions/KV on pp3 but not on pp0-2 whenever drafts were rejected -- the stages
+then feed the same tokens at different positions and long generations degenerate
+(measured at bs16: 12/16 requests loop; bs=1 and MTP=0 are clean).  With
+``VLLM_STEP5_MAX_CONCURRENT_BATCHES=4`` (= pp_size, no slack) the payload's
+counters are already exact and the path is correct (ITL p50 77.6 ms, TPS 786 --
+within noise of the ``=0`` path).  The fix is to deliver the accepted-token
+count through the ring and run the same correction on every stage; until then
+correctness-critical runs use ``VLLM_STEP5_PP_SHM=0``.
+
+Pair it with the same scheduler/engine knobs as the device path:
+``VLLM_STEP5_MAX_CONCURRENT_BATCHES`` (default 5 when enabled; 0 = upstream) and
+``VLLM_STEP5_MQ_MAX_CHUNKS`` (default 16 when enabled; 0 = upstream 10)
 (the fixed ``current_step + pp_size`` rotation fence is installed by
 ``patch_step5_pp_dev_tokens`` which honours this flag too).
 
-Knobs: ``VLLM_STEP5_PP_SHM_WAIT_MS`` (default 100, bounded reader wait),
+Knobs: ``VLLM_STEP5_PP_SHM_WAIT_MS`` (default 500, deadlock guard for the
+reader wait -- a timeout corrupts that chunk only, the next one re-aligns),
 ``VLLM_STEP5_PP_SHM_WAIT_FIRST_MS`` (default 500, first-token wait),
 ``VLLM_STEP5_PP_SHM_TRACE=1`` (per-step resolve trace to
 ``/data/lyq_pypto/shm_trace_pp<rank>.log``).
@@ -88,8 +117,14 @@ from functools import wraps
 
 from vllm.logger import logger
 
-_ENABLED = os.environ.get("VLLM_STEP5_PP_SHM", "1") == "1"
-_WAIT_S = max(0.0, float(os.environ.get("VLLM_STEP5_PP_SHM_WAIT_MS", "100")) / 1e3)
+_ENABLED = os.environ.get("VLLM_STEP5_PP_SHM", "0") == "1"
+# The ring entry is a true pipeline dependency (a stage cannot run chunk N
+# before the last stage sampled chunk N-pp), so the reader must never fall back
+# to the scheduler payload: that payload carries ``-1`` draft placeholders
+# under async scheduling, and feeding it corrupts the whole chunk.  The bound is
+# only a deadlock guard; with the queue depth of this stack the real wait is
+# ~pp-1 stage periods (measured up to ~99 ms with pp=4 at bs=1).
+_WAIT_S = max(0.0, float(os.environ.get("VLLM_STEP5_PP_SHM_WAIT_MS", "500")) / 1e3)
 # First token of a request (the one sampled at the end of its prefill) is a
 # true dependency on the prefill step itself finishing on the last stage, so
 # it may take far longer than the steady-state rotation budget (a 16K-token
@@ -99,6 +134,10 @@ _WAIT_FIRST_S = max(
 )
 _TRACE = os.environ.get("VLLM_STEP5_PP_SHM_TRACE", "0") == "1"
 _TRACE_N = int(os.environ.get("VLLM_STEP5_PP_SHM_TRACE_N", "600"))
+# Diagnostic only: dump the full scheduled input-id chunk each decode step after
+# the ring patch (D2H + sync, never on in production).  Used to diff what each
+# PP stage actually feeds its forward.
+_TRACE_IDS = os.environ.get("VLLM_STEP5_PP_SHM_TRACE_IDS", "0") == "1"
 _APPLIED = False
 
 _SHM_NAME = "step5_pp_tok_v1"
@@ -106,6 +145,15 @@ _ROWS = 32  # >= max_num_seqs
 _RING = 8  # slots of history for the reader's scan-back
 _HDR = 32
 _ENTRY = 4 * 8  # 8 int32 per entry (+4 pad)
+# Entry row: sample(+0) drafts(+4..+12) | crc32(req_id)(+16) | chunk(+20).
+# ``chunk`` is the request's 0-based index of the decode chunk this entry
+# belongs to (the prefill step that samples the first output token publishes
+# chunk 0).  Both sides increment it exactly once per scheduled chunk of the
+# request -- writer on the rows it publishes, reader at plan time -- so the key
+# is aligned by construction.  Unlike ordering by ``seq`` this cannot shift the
+# stream when a step is not patched (timeout / skipped flush), which used to
+# re-feed the previous chunk's tokens on long generations ("need need solve").
+_CIDX_OFF = 20
 _SLOT = _HDR + _ROWS * _ENTRY
 _SHM_SIZE = _SLOT * _RING
 _MAX_DRAFTS = 3
@@ -124,7 +172,9 @@ _PUB = {
     "thread": None,
     "shm": None,
     "seq": 0,
-    "pending": None,  # deque[(req_ids tuple, seq, invalid)]
+    "pending": None,  # deque[(req_ids tuple, seq, invalid, published, cidxs)]
+    "lock": None,  # guards ``pending`` (main thread append vs output thread take)
+    "chunk": None,  # req_id hash -> index of the last published decode chunk
     "buf": None,  # pinned (RING, ROWS, MAX_DRAFTS+1) int32
     "events": None,
     "stream": None,
@@ -194,10 +244,9 @@ def _slot_of(seq: int) -> int:
 def _publish(shm, seq: int, step: int, entries) -> None:
     """Writer (last PP rank, async-output thread).
 
-    ``entries`` is a list of ``(req_id_hash, sample, drafts)`` for the requests
-    that produced a real sampled token this step.  Discarded rows (chunked
-    prefill still in progress) are skipped by the caller so the reader's
-    ordered per-request stream stays one-token-per-decode.
+    ``entries`` is a list of ``(req_id_hash, sample, drafts, chunk)`` for the
+    requests that produced a real sampled token this step.  Discarded rows
+    (chunked prefill still in progress) are skipped by the caller.
     """
     base = _slot_of(seq)
     buf = shm.buf
@@ -209,12 +258,13 @@ def _publish(shm, seq: int, step: int, entries) -> None:
         d = entries[j][2] or ()
         k = max(k, min(len(d), _MAX_DRAFTS))
     for j in range(n):
-        h, s, d = entries[j]
+        h, s, d, cidx = entries[j]
         vals = [int(x) for x in (d or ())][:_MAX_DRAFTS]
         vals.extend([-1] * (_MAX_DRAFTS - len(vals)))
         off = base + _HDR + j * _ENTRY
         struct.pack_into("<4i", buf, off, int(s), vals[0], vals[1], vals[2])
         struct.pack_into("<I", buf, off + 16, int(h))
+        struct.pack_into("<i", buf, off + _CIDX_OFF, int(cidx))
     struct.pack_into("<qqq", buf, base + 8, step, n, k)
     struct.pack_into("<q", buf, base, seq)
 
@@ -222,10 +272,11 @@ def _publish(shm, seq: int, step: int, entries) -> None:
 def _read_all(shm) -> dict:
     """Reader: all published entries, grouped by request id hash.
 
-    Returns ``{hash: [(seq, step, sample, drafts), ...]}`` sorted by seq.
-    Entries are ordered by the writer's monotonic ``seq`` instead of absolute
-    step numbers: the per-stage step counters drift apart (empty steps are not
-    processed identically everywhere).
+    Returns ``{hash: [(seq, step, sample, drafts, chunk), ...]}`` sorted by
+    seq.  The request's token stream is matched on ``chunk`` (per-request
+    decode-chunk index), not on seq order: seq only orders publishes, and the
+    per-stage global step counters drift apart (empty steps are not processed
+    identically everywhere).
     """
     out: dict[int, list] = {}
     buf = shm.buf
@@ -233,17 +284,33 @@ def _read_all(shm) -> dict:
         base = slot * _SLOT
         try:
             seq, s_step, n, k = struct.unpack_from("<qqqq", buf, base)
+            if seq < 0 or n <= 0:
+                continue
+            k = max(0, min(int(k), _MAX_DRAFTS))
+            recs = []
+            for j in range(min(int(n), _ROWS)):
+                off = base + _HDR + j * _ENTRY
+                vals = struct.unpack_from("<4i", buf, off)
+                h = struct.unpack_from("<I", buf, off + 16)[0]
+                cidx = struct.unpack_from("<i", buf, off + _CIDX_OFF)[0]
+                recs.append(
+                    (
+                        int(seq),
+                        int(s_step),
+                        int(vals[0]),
+                        list(vals[1 : 1 + k]),
+                        int(cidx),
+                        int(h),
+                    )
+                )
+            # ``seq`` is written last: if it changed while the rows were being
+            # read, this slot is being refilled -- drop the torn snapshot.
+            if int(struct.unpack_from("<q", buf, base)[0]) != int(seq):
+                continue
         except Exception:
             continue
-        if seq < 0 or n <= 0:
-            continue
-        k = max(0, min(int(k), _MAX_DRAFTS))
-        for j in range(min(int(n), _ROWS)):
-            off = base + _HDR + j * _ENTRY
-            vals = struct.unpack_from("<4i", buf, off)
-            h = struct.unpack_from("<I", buf, off + 16)[0]
-            rec = (int(seq), int(s_step), int(vals[0]), list(vals[1 : 1 + k]))
-            out.setdefault(h, []).append(rec)
+        for rec in recs:
+            out.setdefault(rec[5], []).append(rec[:5])
     for recs in out.values():
         recs.sort(key=lambda r: r[0])
     return out
@@ -257,7 +324,7 @@ def _pub_loop() -> None:
         item = _PUB["q"].get()
         if item is None:
             return
-        ev, buf, req_ids, invalid, seq, step, n, w, rec = item
+        ev, buf, req_ids, invalid, seq, step, n, w, rec, cidxs = item
         try:
             ev.synchronize()
             arr = np.asarray(buf.numpy())
@@ -272,13 +339,17 @@ def _pub_loop() -> None:
                         sample = int(v)
                         break
                 if sample >= 0:
-                    entries.append((_rid_hash(rid), sample, ()))
+                    entries.append(
+                        (_rid_hash(rid), sample, (), int(cidxs[i]))
+                    )
             shm = _PUB["shm"]
             if entries and shm is not None:
                 _publish(shm, seq, step, entries)
                 rec[4] = True
                 if _TRACE:
-                    msg = " ".join(f"{e[0] & 0xFFFF}:{e[1]}" for e in entries[:6])
+                    msg = " ".join(
+                        f"{e[0] & 0xFFFF}:{e[1]}@{e[3]}" for e in entries[:6]
+                    )
                     _trace("W1", f"step={step} seq={seq} n={len(entries)} {msg}")
         except Exception:
             logger.exception("STEP5 shm early publish failed")
@@ -293,7 +364,14 @@ def _pub_init(device) -> None:
     import torch
 
     _PUB["shm"] = _attach()
-    _PUB["pending"] = collections.deque()
+    # Keep state the early hook may already have touched (chunk counters are
+    # bumped before the first publish, from the same call that gets here).
+    if _PUB["pending"] is None:
+        _PUB["pending"] = collections.deque()
+    if _PUB["lock"] is None:
+        _PUB["lock"] = threading.Lock()
+    if _PUB["chunk"] is None:
+        _PUB["chunk"] = {}
     _PUB["q"] = queue.Queue()
     _PUB["thread"] = threading.Thread(
         target=_pub_loop, name="step5-shm-pub", daemon=True
@@ -306,23 +384,28 @@ def _pub_init(device) -> None:
     _PUB["stream"] = torch.npu.Stream()
 
 
-def _take_pending(req_ids, step: int, wait_s: float = 0.020):
+def _take_pending(req_ids, step: int, wait_s: float = 2.0):
     pending = _PUB["pending"]
     if pending is None:
         return None
     key = tuple(req_ids)
-    for i in range(len(pending)):
-        if pending[i][0] == key and int(pending[i][1]) == int(step):
-            rec = pending[i]
-            for _ in range(i + 1):
-                pending.popleft()
-            # The publisher thread registers the slot asynchronously; wait for
-            # it before patching the draft columns (normally already done).
-            deadline = time.perf_counter() + wait_s
-            while not rec[4] and time.perf_counter() < deadline:
-                time.sleep(0.0002)
-            return rec
-    return None
+    with _PUB["lock"]:
+        rec = None
+        for i in range(len(pending)):
+            if pending[i][0] == key and int(pending[i][1]) == int(step):
+                rec = pending[i]
+                for _ in range(i + 1):
+                    pending.popleft()
+                break
+    if rec is None:
+        return None
+    # The publisher thread registers the slot asynchronously; wait for it
+    # before patching the draft columns.  This is a hard dependency (a draft
+    # patch before the publish would be overwritten), so the bound is generous.
+    deadline = time.perf_counter() + wait_s
+    while not rec[4] and time.perf_counter() < deadline:
+        time.sleep(0.0002)
+    return rec
 
 
 def _update_drafts(shm, seq, req_ids, sampled, drafts, invalid) -> None:
@@ -356,61 +439,48 @@ def _update_drafts(shm, seq, req_ids, sampled, drafts, invalid) -> None:
         struct.pack_into("<q", buf, base + 24, kmax)
 
 
-def _drafts_for_seq(shm, seq: int, rid_hash: int):
-    """Current draft list for one request in a specific published slot."""
-    base = _slot_of(seq)
-    buf = shm.buf
-    try:
-        h_seq, _s_step, n, k = struct.unpack_from("<qqqq", buf, base)
-    except Exception:
-        return None
-    if int(h_seq) != int(seq) or int(n) <= 0 or int(k) <= 0:
-        return None
-    k = max(0, min(int(k), _MAX_DRAFTS))
-    for j in range(min(int(n), _ROWS)):
-        off = base + _HDR + j * _ENTRY
-        if struct.unpack_from("<I", buf, off + 16)[0] == rid_hash:
-            vals = struct.unpack_from("<4i", buf, off)
-            return list(vals[1 : 1 + k])
-    return None
-
-
-def _await_drafts(shm, seq: int, rid_hash: int, need: int, wait_s: float = 0.020):
+def _await_drafts(shm, rid_hash: int, chunk: int, need: int, wait_s: float = 0.500):
     """Wait (bounded) for the writer to patch an entry's draft columns.
 
     The early publisher puts the sampled token in the ring before the MTP draft
     graph has run; the async-output thread then patches the draft columns of
     the same slot.  A reader that grabs the entry inside that window would run
     the target forward with placeholder drafts (``-1``) at the verify
-    positions, which corrupts everything sampled from them.
+    positions, which corrupts everything sampled from them -- and only the
+    early stages see the window, so the stages would disagree.
+
+    Looked up by (request, chunk) over the whole ring instead of by slot: the
+    entry may have been published in an older slot, and the chunk index is the
+    stable name of this row.
     """
     deadline = time.perf_counter() + wait_s
+    drafts: list = []
     while True:
-        drafts = _drafts_for_seq(shm, seq, rid_hash)
-        if drafts is not None and len(drafts) >= need:
-            return drafts
+        rec = _match_chunk(_read_all(shm).get(rid_hash), chunk)
+        if rec is not None:
+            drafts = rec[3] or []
+            if len(drafts) >= need:
+                return drafts
         if time.perf_counter() >= deadline:
-            return drafts or []
+            return drafts
         time.sleep(0.0002)
 
 
-def _oldest_unconsumed(recs, last_seq: int):
+def _match_chunk(recs, need: int):
+    """Entry published for the request's decode chunk ``need`` (0-based).
+
+    Exact match on the per-request chunk index: a chunk the reader could not
+    patch (waited out the budget / the flush was skipped) leaves the stream
+    aligned, because the next chunk asks for its own index instead of "the next
+    entry in seq order" (which used to shift every later chunk by one chunk and
+    printed every token twice on long generations).
+    """
     if not recs:
         return None
-    if last_seq is None or last_seq < 0:
-        last_seq = -1
-    for rec in recs:
-        if rec[0] > last_seq:
+    for rec in reversed(recs):  # newest seq first
+        if rec[4] == need:
             return rec
     return None
-
-
-def _max_seq(data) -> int:
-    best = -1
-    for recs in data.values():
-        if recs and recs[-1][0] > best:
-            best = recs[-1][0]
-    return best
 
 
 def _is_writer_rank() -> bool:
@@ -468,8 +538,15 @@ def _install_writer() -> None:
                 seq, invalid = rec[2], rec[3]
                 if rec[4]:
                     _update_drafts(shm, seq, req_ids, sampled, drafts, invalid)
-                elif _TRACE:
-                    _trace("W2", f"seq={seq} not published yet")
+                else:
+                    # The early publisher never wrote the slot: this chunk has
+                    # no sample in the ring (it will hit the reader's timeout).
+                    logger.warning(
+                        "STEP5 shm publisher: step=%s seq=%s slot not published "
+                        "within the wait; chunk will fall back on the payload",
+                        step,
+                        seq,
+                    )
                 if _TRACE:
                     msg = " ".join(
                         f"{rid[-6:]}:parsed={int(sampled[i][-1]) if (i < len(sampled) and sampled[i]) else -1}"
@@ -479,10 +556,31 @@ def _install_writer() -> None:
                     _trace("W2", f"seq={seq} {msg}")
             else:
                 # Fallback (early path disabled or its record was lost).
+                if _PUB["chunk"] is None:
+                    _PUB["chunk"] = {}
+                chunks = _PUB["chunk"]
+                if _EARLY:
+                    # Not expected: the early hook always records the step.
+                    logger.warning(
+                        "STEP5 shm publisher: step=%s has no pending record "
+                        "(early publish? %s)",
+                        step,
+                        _EARLY,
+                    )
                 entries = []
+                invalid = set(
+                    int(i) for i in (getattr(self, "_invalid_req_indices", []) or ())
+                )
                 for i, rid in enumerate(req_ids):
-                    if i >= len(sampled):
+                    if i >= len(sampled) or i in invalid:
                         continue
+                    h = _rid_hash(rid)
+                    if _EARLY:
+                        # The index was already assigned by the early hook.
+                        cidx = chunks.get(h, -1)
+                    else:
+                        cidx = chunks.get(h, -1) + 1
+                        chunks[h] = cidx
                     toks = sampled[i]
                     if not toks:
                         continue
@@ -490,7 +588,7 @@ def _install_writer() -> None:
                     if sample < 0:
                         continue
                     d = drafts[i] if i < len(drafts) else ()
-                    entries.append((_rid_hash(rid), sample, d))
+                    entries.append((h, sample, d, cidx))
                 if entries:
                     seq = _next_seq()
                     _publish(shm, seq, step, entries)
@@ -532,13 +630,37 @@ def _install_early_publish() -> None:
 
             if not get_pp_group().is_last_rank or not _is_writer_rank():
                 return result
-            sampled = getattr(sampler_output, "sampled_token_ids", None)
-            if sampled is None or not hasattr(sampled, "shape"):
-                return result
             req_ids = list(result[3])
             if not req_ids:
                 return result
             n = len(req_ids)
+            inv = set(int(i) for i in (result[5] or ()))
+            step = int(getattr(self, "_step5_tl_step", 0) or 0)
+            # Per-request decode-chunk index, assigned once here (main thread)
+            # so the publisher thread and the fallback publish path share it,
+            # and assigned before any sample check: a chunk whose sample turns
+            # out unusable must still advance the writer's side (the reader
+            # advances on every scheduled chunk and then heals on the next).
+            # Resumed requests restart their counter (the reader resets its
+            # side on the same payload field).
+            chunks = _PUB["chunk"]
+            if chunks is None:
+                chunks = _PUB["chunk"] = {}
+            try:
+                for rid in scheduler_output.scheduled_cached_reqs.resumed_req_ids or ():
+                    chunks.pop(_rid_hash(rid), None)
+            except Exception:
+                pass
+            cidxs = [None] * n
+            for i, rid in enumerate(req_ids):
+                if i in inv:
+                    continue
+                h = _rid_hash(rid)
+                cidxs[i] = chunks.get(h, -1) + 1
+                chunks[h] = cidxs[i]
+            sampled = getattr(sampler_output, "sampled_token_ids", None)
+            if sampled is None or not hasattr(sampled, "shape"):
+                return result
             _pub_init(getattr(self, "device", None))
             w = min(int(sampled.shape[1]), _PUB["width"])
             if w <= 0:
@@ -557,19 +679,13 @@ def _install_early_publish() -> None:
             buf[:n, :w].copy_(sampled[:n, :w], non_blocking=True)
             ev.record(cur)
             seq = _next_seq()
-            step = int(getattr(self, "_step5_tl_step", 0) or 0)
-            rec = [
-                tuple(req_ids),
-                int(step),
-                int(seq),
-                set(int(i) for i in (result[5] or ())),
-                False,
-            ]
+            rec = [tuple(req_ids), int(step), int(seq), inv, False, cidxs]
             pending = _PUB["pending"]
-            pending.append(rec)
-            while len(pending) > 16:
-                pending.popleft()
-            _PUB["q"].put((ev, buf, req_ids, result[5], seq, step, n, w, rec))
+            with _PUB["lock"]:
+                pending.append(rec)
+                while len(pending) > 16:
+                    pending.popleft()
+            _PUB["q"].put((ev, buf, req_ids, result[5], seq, step, n, w, rec, cidxs))
         except Exception:
             logger.exception("STEP5 shm early publish hook failed")
         return result
@@ -608,13 +724,18 @@ def _install_reader() -> None:
 
     state = {
         "shm": None,
-        "consumed": {},  # rid hash -> seq of the last consumed entry
-        "seen": set(),  # rid hashes that have already consumed a token
+        "seen": set(),  # rid hashes that have already resolved a token
+        "chunk": {},  # rid hash -> index of the last planned decode chunk
         "step": None,  # per-step plan
     }
 
     def _decode_rows(self, scheduler_output):
-        """Current-batch rows that consume a previous-step sampled token."""
+        """Current-batch rows that consume a previous-step sampled token.
+
+        Returns ``({req_id: row_index}, cached_idx)``.  Rows in their prefill
+        chunk (or with no output token yet) are excluded: their inputs are
+        prompt tokens and always come from the scheduler payload.
+        """
         req_data = scheduler_output.scheduled_cached_reqs
         cached_idx = {rid: i for i, rid in enumerate(req_data.req_ids)}
         resumed = set(req_data.resumed_req_ids)
@@ -623,7 +744,8 @@ def _install_reader() -> None:
             ci = cached_idx.get(rid)
             if ci is None or rid in resumed:
                 continue
-            if int(req_data.num_output_tokens[ci]) <= 0:
+            no = int(req_data.num_output_tokens[ci])
+            if no <= 0:
                 # first output token not even scheduled yet (fresh prefill /
                 # fully cached prompt): its input comes from the payload
                 continue
@@ -647,17 +769,17 @@ def _install_reader() -> None:
             state["shm"] = _attach()
         data = _read_all(state["shm"])
         req_data = scheduler_output.scheduled_cached_reqs
-        # New / resumed requests start a fresh per-request token stream: ignore
-        # every entry published before this scheduling step.
-        base_seq = _max_seq(data)
+        # New / resumed requests restart their stream: forget the "first token"
+        # state so the generous first-token budget applies again, and restart
+        # the per-request chunk counter (the writer resets on the same field).
         for nr in getattr(scheduler_output, "scheduled_new_reqs", []) or []:
             h = _rid_hash(nr.req_id)
-            state["consumed"][h] = base_seq
             state["seen"].discard(h)
+            state["chunk"].pop(h, None)
         for rid in req_data.resumed_req_ids:
             h = _rid_hash(rid)
-            state["consumed"][h] = base_seq
             state["seen"].discard(h)
+            state["chunk"].pop(h, None)
 
         rows, cached_idx = _decode_rows(self, scheduler_output)
         if not rows:
@@ -665,18 +787,23 @@ def _install_reader() -> None:
             return
         vals: dict[str, tuple] = {}
         pending: dict[str, int] = {}
+        chunks = state["chunk"]
         for rid, row_i in rows.items():
             h = _rid_hash(rid)
-            rec = _oldest_unconsumed(data.get(h), state["consumed"].get(h, base_seq))
+            # The prefill step that samples the first output token publishes
+            # chunk 0, so the first decode chunk also asks for 0.
+            cidx = chunks.get(h, -1) + 1
+            chunks[h] = cidx
+            rec = _match_chunk(data.get(h), cidx)
             if rec is not None:
-                state["consumed"][h] = rec[0]
                 state["seen"].add(h)
                 vals[rid] = rec
             else:
-                pending[rid] = row_i
+                pending[rid] = int(cidx)
         if _TRACE:
             desc = " ".join(
-                f"{rid[-6:]}:nc={int(req_data.num_computed_tokens[cached_idx[rid]])}"
+                f"{rid[-6:]}:c={chunks.get(_rid_hash(rid), -1)}"
+                f"/nc={int(req_data.num_computed_tokens[cached_idx[rid]])}"
                 f"/pl={len(self.requests[rid].prompt_token_ids)}"
                 f"/no={int(req_data.num_output_tokens[cached_idx[rid]])}"
                 f"/ns={int(scheduler_output.num_scheduled_tokens.get(rid, -1))}"
@@ -687,6 +814,12 @@ def _install_reader() -> None:
                 "P",
                 f"step={int(getattr(self, '_step5_tl_step', 0) or 0)} "
                 f"rows={len(rows)} pend={len(pending)} {desc}",
+            )
+        if _TRACE and state.get("step") is not None:
+            _trace(
+                "D",
+                f"step={int(getattr(self, '_step5_tl_step', 0) or 0)} "
+                f"prev_step={state['step'].get('step')} unflushed=1",
             )
         state["step"] = {
             "step": int(getattr(self, "_step5_tl_step", 0) or 0),
@@ -707,7 +840,13 @@ def _install_reader() -> None:
         return result
 
     def _resolve(pending: dict, vals: dict) -> float:
-        """Wait (bounded) for the pending requests' next ring entries."""
+        """Wait (bounded) for the pending requests' ring entries.
+
+        ``pending`` maps req_id -> required output-token index.  A miss is a
+        true dependency (the last stage has not sampled that chunk yet), so
+        this blocks until it arrives; the bound only guards against a dead
+        publisher.
+        """
         if not pending:
             return 0.0
         t0 = time.perf_counter()
@@ -723,9 +862,8 @@ def _install_reader() -> None:
         while True:
             for rid in list(pending):
                 h = _rid_hash(rid)
-                rec = _oldest_unconsumed(data.get(h), state["consumed"].get(h, -1))
+                rec = _match_chunk(data.get(h), pending[rid])
                 if rec is not None:
-                    state["consumed"][h] = rec[0]
                     state["seen"].add(h)
                     vals[rid] = rec
                     del pending[rid]
@@ -741,6 +879,14 @@ def _install_reader() -> None:
     def _apply_tokens(self_, scheduler_output, num_reqs: int, cu_num_tokens) -> None:
         plan = state.get("step")
         if not plan or scheduler_output is None or cu_num_tokens is None:
+            if _TRACE:
+                _trace(
+                    "X",
+                    f"step={int(getattr(self_, '_step5_tl_step', 0) or 0)} "
+                    f"plan={'y' if plan else 'n'} "
+                    f"so={'y' if scheduler_output is not None else 'n'} "
+                    f"cu={'y' if cu_num_tokens is not None else 'n'}",
+                )
             return
         state["step"] = None
         rows = plan["rows"]
@@ -749,6 +895,16 @@ def _install_reader() -> None:
         with _timer("shm_wait"):
             waited_ms = _resolve(pending, vals) if pending else 0.0
         if not vals:
+            # Nothing resolved at all (timeout / all rows skipped).  The rows
+            # keep the scheduler-payload values; the stream stays aligned
+            # because the next chunk matches on its own output index.
+            logger.warning(
+                "STEP5 shm reader: step=%s resolved no ring entry in %.1f ms "
+                "(%d row(s) on the scheduler payload)",
+                plan["step"],
+                waited_ms,
+                len(rows),
+            )
             return
         spec_tokens = scheduler_output.scheduled_spec_decode_tokens
         flat: list[int] = []
@@ -769,17 +925,41 @@ def _install_reader() -> None:
             drafts = rec[3] or ()
             if dl > 0 and len(drafts) < dl:
                 drafts = _await_drafts(
-                    state["shm"], rec[0], _rid_hash(rid), min(dl, _MAX_DRAFTS)
+                    state["shm"], _rid_hash(rid), rec[4], min(dl, _MAX_DRAFTS)
                 )
             flat.append(fi - dl)
             vals_out.append(int(rec[2]))
+            nd = 0
             for j, dv in enumerate(drafts[:dl]):
                 if int(dv) < 0:
                     continue
                 flat.append(fi - dl + 1 + j)
                 vals_out.append(int(dv))
-            sources[rid] = "shm"
+                nd += 1
+            sources[rid] = f"shm:{nd}/{dl}"
+            if dl > 0 and nd < dl:
+                # The draft columns were not patched in time: the verify slots
+                # of this chunk disagree across stages.  Loud, rare, and the
+                # only known way to corrupt a chunk with an aligned stream.
+                logger.warning(
+                    "STEP5 shm reader: step=%s req=%s drafts %d/%d not "
+                    "delivered before the forward",
+                    plan["step"],
+                    rid[-8:],
+                    nd,
+                    dl,
+                )
         if flat:
+            if _TRACE_IDS:
+                try:
+                    _n = int(cu_num_tokens[-1]) if len(cu_num_tokens) else 0
+                    _pre = self_.input_ids.gpu[:_n].to("cpu").tolist()
+                    _trace(
+                        "IB",
+                        f"step={plan['step']} cu={[int(x) for x in cu_num_tokens[: num_reqs + 1]]} ids={_pre}",
+                    )
+                except Exception:
+                    pass
             with _timer("shm_patch"):
                 import torch
 
@@ -800,6 +980,16 @@ def _install_reader() -> None:
                 idx_gpu[:cnt].copy_(idx_cpu[:cnt], non_blocking=True)
                 val_gpu[:cnt].copy_(val_cpu[:cnt], non_blocking=True)
                 self_.input_ids.gpu.scatter_(0, idx_gpu[:cnt], val_gpu[:cnt])
+        if _TRACE_IDS:
+            try:
+                _n = int(cu_num_tokens[-1]) if len(cu_num_tokens) else 0
+                _post = self_.input_ids.gpu[:_n].to("cpu").tolist()
+                _trace(
+                    "IA",
+                    f"step={plan['step']} flat={list(flat)} vals={list(vals_out)} ids={_post}",
+                )
+            except Exception:
+                pass
         if _TRACE:
             msg = " ".join(
                 f"{rid[-6:]}:{sources.get(rid, '?')}:{(rec[2] if (rec := vals.get(rid)) else -1)}"
@@ -811,13 +1001,14 @@ def _install_reader() -> None:
                 f"step={plan['step']} n={len(rows)} wait_ms={waited_ms:.2f} "
                 f"pending={len(pending)} {msg}",
             )
-        if waited_ms > 5.0 or pending:
+        if pending:
             logger.warning(
                 "STEP5 shm reader: step=%s waited %.2f ms, %d token(s) fell "
-                "back to the scheduler payload",
+                "back to the scheduler payload (out_idx %s)",
                 plan["step"],
                 waited_ms,
                 len(pending),
+                sorted(pending.values())[:4],
             )
 
     @wraps(orig_prepare)
@@ -827,6 +1018,12 @@ def _install_reader() -> None:
         # host-side metadata work between them still overlaps with the previous
         # replay (the token is the last thing the step actually waits for).
         plan = state.get("step")
+        if _TRACE:
+            _trace(
+                "C",
+                f"step={int(getattr(self, '_step5_tl_step', 0) or 0)} "
+                f"plan={'y' if plan else 'n'} cu={-1 if cu_num_tokens is None else len(cu_num_tokens)}",
+            )
         if plan:
             plan["cu"] = cu_num_tokens
             plan["num_reqs"] = num_reqs
@@ -838,6 +1035,8 @@ def _install_reader() -> None:
 
         @wraps(orig_meta)
         def _calc_spec_decode_metadata(self, num_draft_tokens, cu_num_scheduled_tokens):
+            if _TRACE:
+                _trace("S", f"step={int(getattr(self, '_step5_tl_step', 0) or 0)}")
             _flush_pending(self)
             return orig_meta(self, num_draft_tokens, cu_num_scheduled_tokens)
 
@@ -848,6 +1047,8 @@ def _install_reader() -> None:
 
         @wraps(orig_fwd)
         def _model_forward(self, num_tokens_padded, *args, **kwargs):
+            if _TRACE:
+                _trace("M", f"step={int(getattr(self, '_step5_tl_step', 0) or 0)}")
             _flush_pending(self)
             return orig_fwd(self, num_tokens_padded, *args, **kwargs)
 
@@ -856,6 +1057,12 @@ def _install_reader() -> None:
 
     def _flush_pending(self_) -> None:
         plan = state.get("step")
+        if _TRACE:
+            _trace(
+                "F",
+                f"step={int(getattr(self_, '_step5_tl_step', 0) or 0)} "
+                f"plan={'y' if plan else 'n'}",
+            )
         if not plan:
             return
         try:

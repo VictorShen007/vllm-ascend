@@ -305,7 +305,7 @@ _STEP5_DEFER_DRAFT_D2H = os.environ.get("VLLM_STEP5_DEFER_DRAFT_D2H", "1") == "1
 # S2（2026-11-19 移植）：PP token shm v2 的写端挂在 _Step5AsyncGPUModelRunnerOutput.get_output
 # （早发布后的 draft 补写 / 回退整行发布）。PP_SHM 打开时必须用这个子类，即使 S3 的
 # deferred draft D2H 没开（draft_pending=None 时行为与基类一致）。
-_STEP5_PP_SHM_OUTPUT = os.environ.get("VLLM_STEP5_PP_SHM", "1") == "1"
+_STEP5_PP_SHM_OUTPUT = os.environ.get("VLLM_STEP5_PP_SHM", "0") == "1"
 
 
 class _Step5AsyncGPUModelRunnerOutput(AsyncGPUModelRunnerOutput):

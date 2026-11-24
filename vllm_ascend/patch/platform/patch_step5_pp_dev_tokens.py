@@ -69,7 +69,7 @@ def _ftrace(msg: str) -> None:
 
 _ENABLED = (
     os.environ.get("VLLM_STEP5_PP_DEV_TOKENS", "0") == "1"
-    or os.environ.get("VLLM_STEP5_PP_SHM", "1") == "1"
+    or os.environ.get("VLLM_STEP5_PP_SHM", "0") == "1"
 )
 _APPLIED = False
 

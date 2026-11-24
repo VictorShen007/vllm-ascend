@@ -41,7 +41,7 @@ def _step5_pp_shm_on() -> bool:
     ``VLLM_STEP5_PP_SHM=0`` therefore restores the upstream engine behaviour
     (queue depth = pp_size, MessageQueue ring = 10) in one go.
     """
-    return os.environ.get("VLLM_STEP5_PP_SHM", "1") != "0"
+    return os.environ.get("VLLM_STEP5_PP_SHM", "0") != "0"
 
 
 def _batches_default() -> int:
