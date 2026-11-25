@@ -102,8 +102,8 @@ kernel correction is bypassed for that step (its ``prev_req_id_to_index``
 mapping cannot express the gap).  Rows whose entry could not be resolved keep
 the payload value and drop their shadow.
 
-Activation: ``VLLM_STEP5_PP_SHM`` (**default 0** on this tree; ``=1`` enables
-the ring and also the queue-depth overrides below).  The accepted-count
+Activation: ``VLLM_STEP5_PP_SHM`` (**default 1** on this tree; ``=0`` restores
+the upstream payload path and the upstream queue depth).  The accepted-count
 correction can be disabled for A/B with ``VLLM_STEP5_PP_SHM_ACCEPT=0``.
 
 Pair it with the same scheduler/engine knobs as the device path:
@@ -131,7 +131,7 @@ from functools import wraps
 
 from vllm.logger import logger
 
-_ENABLED = os.environ.get("VLLM_STEP5_PP_SHM", "0") == "1"
+_ENABLED = os.environ.get("VLLM_STEP5_PP_SHM", "1") == "1"
 # The ring entry is a true pipeline dependency (a stage cannot run chunk N
 # before the last stage sampled chunk N-pp), so the reader must never fall back
 # to the scheduler payload: that payload carries ``-1`` draft placeholders

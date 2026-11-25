@@ -40,7 +40,8 @@ so the engine can run ``batch_queue_size - 1`` steps ahead of the outputs.  Pair
 with ``VLLM_STEP5_MAX_CONCURRENT_BATCHES=6`` (one extra batch queue slot ->
 ~1 period of pipeline slack) and ``VLLM_STEP5_MQ_MAX_CHUNKS=16``.
 
-Activation: ``VLLM_STEP5_PP_DEV_TOKENS=1`` (default 0 = current behaviour).
+Activation: ``VLLM_STEP5_PP_DEV_TOKENS=1``, or ``VLLM_STEP5_PP_SHM`` which is
+on by default on this tree (``=0`` restores the upstream fence).
 """
 
 from __future__ import annotations
@@ -69,7 +70,7 @@ def _ftrace(msg: str) -> None:
 
 _ENABLED = (
     os.environ.get("VLLM_STEP5_PP_DEV_TOKENS", "0") == "1"
-    or os.environ.get("VLLM_STEP5_PP_SHM", "0") == "1"
+    or os.environ.get("VLLM_STEP5_PP_SHM", "1") == "1"
 )
 _APPLIED = False
 
