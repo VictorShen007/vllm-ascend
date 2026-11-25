@@ -72,25 +72,39 @@ prompt payload and are never overwritten.
 
 Layout (little endian): header 32B ``seq(i64) step(i64) n(i64) k(i64)``
 then ``ROWS`` entries of ``4 int32`` (sample + up to 3 drafts), a crc32 of the
-request id at +16 and the per-request chunk index at +20.  ``seq`` is written
-last, so a reader never sees a half-written step.
+request id at +16, the per-request chunk index at +20 and the step's
+valid-sampled-token count at +24.  ``seq`` is written last, so a reader never
+sees a half-written step.
+
+Accepted-token counts (v3.1, 2026-11-25)
+----------------------------------------
+The ITL gain of this path needs the engine to run *ahead* of the last stage's
+outputs (``VLLM_STEP5_MAX_CONCURRENT_BATCHES`` > pp_size).  Under the 3.2.2
+line the scheduler payload's ``num_computed_tokens`` is then optimistic (it
+assumes every draft of the previous step was accepted).  The built-in
+correction (``update_num_computed_tokens_for_batch_change``) can only fix rows
+that were in the *immediately previous* batch, and with a deep queue a request
+is scheduled roughly once every pp_size steps -- so the rows that skip a step
+keep the optimistic value **on every rank, pp3 included**.  Same tokens then
+land at different positions than the accepted history and long generations
+degenerate (measured at bs16: 12/16 requests loop).
+
+The ring now also carries each entry's valid-sampled-token count (the number of
+tokens the step actually appended, i.e. 1 + accepted drafts).  Since a row's
+verified entry is exactly its request's previous chunk, the reader keeps a
+per-request shadow of the corrected counter and rebuilds it on every rank:
+
+* first decode chunk: the payload value is the prompt length -- adopt it;
+* later chunks: ``nc = shadow + nacc(entry)`` (works across scheduling gaps).
+
+The rebuilt value replaces the batch's CPU counter mirror, and the upstream
+kernel correction is bypassed for that step (its ``prev_req_id_to_index``
+mapping cannot express the gap).  Rows whose entry could not be resolved keep
+the payload value and drop their shadow.
 
 Activation: ``VLLM_STEP5_PP_SHM`` (**default 0** on this tree; ``=1`` enables
-the ring and also the queue-depth overrides below).
-
-Known limitation (2026-11-24, open): the ITL gain of this path needs the engine
-to run *ahead* of the last stage's outputs (``VLLM_STEP5_MAX_CONCURRENT_BATCHES``
-> pp_size).  Under the 3.2.2 line that run-ahead is numerically unsound with
-MTP: the non-last ranks never get ``valid_sampled_token_count_gpu`` (only the
-sampler rank does), so ``update_num_computed_tokens_for_batch_change`` corrects
-positions/KV on pp3 but not on pp0-2 whenever drafts were rejected -- the stages
-then feed the same tokens at different positions and long generations degenerate
-(measured at bs16: 12/16 requests loop; bs=1 and MTP=0 are clean).  With
-``VLLM_STEP5_MAX_CONCURRENT_BATCHES=4`` (= pp_size, no slack) the payload's
-counters are already exact and the path is correct (ITL p50 77.6 ms, TPS 786 --
-within noise of the ``=0`` path).  The fix is to deliver the accepted-token
-count through the ring and run the same correction on every stage; until then
-correctness-critical runs use ``VLLM_STEP5_PP_SHM=0``.
+the ring and also the queue-depth overrides below).  The accepted-count
+correction can be disabled for A/B with ``VLLM_STEP5_PP_SHM_ACCEPT=0``.
 
 Pair it with the same scheduler/engine knobs as the device path:
 ``VLLM_STEP5_MAX_CONCURRENT_BATCHES`` (default 5 when enabled; 0 = upstream) and
@@ -154,6 +168,16 @@ _ENTRY = 4 * 8  # 8 int32 per entry (+4 pad)
 # stream when a step is not patched (timeout / skipped flush), which used to
 # re-feed the previous chunk's tokens on long generations ("need need solve").
 _CIDX_OFF = 20
+# +24: the step's valid-sampled-token count for this request (1 + accepted
+# drafts; the rejection sampler's count of non-negative ``sampled_token_ids``).
+# The non-last stages use it to run the same ``num_computed_tokens`` correction
+# as the sampler rank, so every stage feeds the same token at the same position
+# even when the engine runs ahead of pp3's outputs.
+_ACC_OFF = 24
+# Enable the accepted-count correction on the non-last stages (default on; it is
+# a no-op with ``MAX_CONCURRENT_BATCHES <= pp_size``, where the payload counters
+# are already exact).
+_ACCEPT = os.environ.get("VLLM_STEP5_PP_SHM_ACCEPT", "1") == "1"
 _SLOT = _HDR + _ROWS * _ENTRY
 _SHM_SIZE = _SLOT * _RING
 _MAX_DRAFTS = 3
@@ -244,8 +268,9 @@ def _slot_of(seq: int) -> int:
 def _publish(shm, seq: int, step: int, entries) -> None:
     """Writer (last PP rank, async-output thread).
 
-    ``entries`` is a list of ``(req_id_hash, sample, drafts, chunk)`` for the
-    requests that produced a real sampled token this step.  Discarded rows
+    ``entries`` is a list of ``(req_id_hash, sample, drafts, chunk, nacc)`` for
+    the requests that produced a real sampled token this step (``nacc`` = the
+    step's valid-sampled-token count = 1 + accepted drafts).  Discarded rows
     (chunked prefill still in progress) are skipped by the caller.
     """
     base = _slot_of(seq)
@@ -258,13 +283,14 @@ def _publish(shm, seq: int, step: int, entries) -> None:
         d = entries[j][2] or ()
         k = max(k, min(len(d), _MAX_DRAFTS))
     for j in range(n):
-        h, s, d, cidx = entries[j]
+        h, s, d, cidx, nacc = entries[j]
         vals = [int(x) for x in (d or ())][:_MAX_DRAFTS]
         vals.extend([-1] * (_MAX_DRAFTS - len(vals)))
         off = base + _HDR + j * _ENTRY
         struct.pack_into("<4i", buf, off, int(s), vals[0], vals[1], vals[2])
         struct.pack_into("<I", buf, off + 16, int(h))
         struct.pack_into("<i", buf, off + _CIDX_OFF, int(cidx))
+        struct.pack_into("<i", buf, off + _ACC_OFF, int(nacc))
     struct.pack_into("<qqq", buf, base + 8, step, n, k)
     struct.pack_into("<q", buf, base, seq)
 
@@ -272,11 +298,13 @@ def _publish(shm, seq: int, step: int, entries) -> None:
 def _read_all(shm) -> dict:
     """Reader: all published entries, grouped by request id hash.
 
-    Returns ``{hash: [(seq, step, sample, drafts, chunk), ...]}`` sorted by
-    seq.  The request's token stream is matched on ``chunk`` (per-request
+    Returns ``{hash: [(seq, step, sample, drafts, chunk, nacc), ...]}`` sorted
+    by seq.  The request's token stream is matched on ``chunk`` (per-request
     decode-chunk index), not on seq order: seq only orders publishes, and the
     per-stage global step counters drift apart (empty steps are not processed
-    identically everywhere).
+    identically everywhere).  ``nacc`` is the step's valid-sampled-token count
+    (1 + accepted drafts), used by the non-last stages to mirror pp3's
+    ``num_computed_tokens`` correction.
     """
     out: dict[int, list] = {}
     buf = shm.buf
@@ -293,6 +321,7 @@ def _read_all(shm) -> dict:
                 vals = struct.unpack_from("<4i", buf, off)
                 h = struct.unpack_from("<I", buf, off + 16)[0]
                 cidx = struct.unpack_from("<i", buf, off + _CIDX_OFF)[0]
+                nacc = struct.unpack_from("<i", buf, off + _ACC_OFF)[0]
                 recs.append(
                     (
                         int(seq),
@@ -300,6 +329,7 @@ def _read_all(shm) -> dict:
                         int(vals[0]),
                         list(vals[1 : 1 + k]),
                         int(cidx),
+                        int(nacc),
                         int(h),
                     )
                 )
@@ -310,7 +340,7 @@ def _read_all(shm) -> dict:
         except Exception:
             continue
         for rec in recs:
-            out.setdefault(rec[5], []).append(rec[:5])
+            out.setdefault(rec[6], []).append(rec[:6])
     for recs in out.values():
         recs.sort(key=lambda r: r[0])
     return out
@@ -333,14 +363,20 @@ def _pub_loop() -> None:
             for i, rid in enumerate(req_ids):
                 if i in inv or i >= n:
                     continue
+                row = [int(v) for v in arr[i, :w].tolist()]
                 sample = -1
-                for v in arr[i, :w][::-1].tolist():
-                    if int(v) >= 0:
-                        sample = int(v)
+                for v in reversed(row):
+                    if v >= 0:
+                        sample = v
                         break
                 if sample >= 0:
+                    # Number of tokens this step actually appended to the
+                    # sequence (1 + accepted drafts): rejected drafts are -1 in
+                    # the rejection sampler's output, exactly what
+                    # ``valid_sampled_tokens_count`` counts on pp3.
+                    nacc = sum(1 for v in row if v >= 0)
                     entries.append(
-                        (_rid_hash(rid), sample, (), int(cidxs[i]))
+                        (_rid_hash(rid), sample, (), int(cidxs[i]), nacc)
                     )
             shm = _PUB["shm"]
             if entries and shm is not None:
@@ -588,7 +624,9 @@ def _install_writer() -> None:
                     if sample < 0:
                         continue
                     d = drafts[i] if i < len(drafts) else ()
-                    entries.append((h, sample, d, cidx))
+                    # ``toks`` holds only the valid (non-placeholder) sampled
+                    # ids, so its length is this step's accepted-token count.
+                    entries.append((h, sample, d, cidx, len(toks)))
                 if entries:
                     seq = _next_seq()
                     _publish(shm, seq, step, entries)
@@ -727,6 +765,15 @@ def _install_reader() -> None:
         "seen": set(),  # rid hashes that have already resolved a token
         "chunk": {},  # rid hash -> index of the last planned decode chunk
         "step": None,  # per-step plan
+        # Previous step's batch layout (input_batch row order after that step's
+        # ``_update_states``) and the draft count scheduled on each row.  The
+        # accepted-count correction needs the previous row indices: pp3's
+        # ``prev_req_id_to_index`` comes from ``_bookkeeping_sync``, which the
+        # non-last ranks never run.
+        # Per-request corrected ``num_computed_tokens`` (the value before the
+        # request's next chunk).  Maintained on every rank; see
+        # ``_apply_accept_correction``.
+        "shadow": {},
     }
 
     def _decode_rows(self, scheduler_output):
@@ -770,16 +817,25 @@ def _install_reader() -> None:
         data = _read_all(state["shm"])
         req_data = scheduler_output.scheduled_cached_reqs
         # New / resumed requests restart their stream: forget the "first token"
-        # state so the generous first-token budget applies again, and restart
-        # the per-request chunk counter (the writer resets on the same field).
+        # state so the generous first-token budget applies again, restart the
+        # per-request chunk counter (the writer resets on the same field) and
+        # drop the corrected-counter shadow (the request recomputes from its
+        # prompt).  Finished / preempted requests go away for good.
+        shadow = state["shadow"]
+        for rid in getattr(scheduler_output, "finished_req_ids", ()) or ():
+            shadow.pop(rid, None)
+        for rid in getattr(scheduler_output, "preempted_req_ids", ()) or ():
+            shadow.pop(rid, None)
         for nr in getattr(scheduler_output, "scheduled_new_reqs", []) or []:
             h = _rid_hash(nr.req_id)
             state["seen"].discard(h)
             state["chunk"].pop(h, None)
+            shadow.pop(nr.req_id, None)
         for rid in req_data.resumed_req_ids:
             h = _rid_hash(rid)
             state["seen"].discard(h)
             state["chunk"].pop(h, None)
+            shadow.pop(rid, None)
 
         rows, cached_idx = _decode_rows(self, scheduler_output)
         if not rows:
@@ -892,8 +948,12 @@ def _install_reader() -> None:
         rows = plan["rows"]
         vals = plan["vals"]
         pending = plan["pending"]
+        # Non-last ranks already resolved (and timed) the wait at the top of
+        # ``_prepare_inputs`` -- the accepted-count correction needs the
+        # entries there; here ``pending`` is empty for them.
+        waited_ms = float(plan.get("wait_ms", 0.0))
         with _timer("shm_wait"):
-            waited_ms = _resolve(pending, vals) if pending else 0.0
+            waited_ms += _resolve(pending, vals) if pending else 0.0
         if not vals:
             # Nothing resolved at all (timeout / all rows skipped).  The rows
             # keep the scheduler-payload values; the stream stays aligned
@@ -1074,6 +1134,112 @@ def _install_reader() -> None:
             )
         except Exception:
             logger.exception("STEP5 shm reader patch failed")
+
+    def _apply_accept_correction(self_, plan) -> None:
+        """Rebuild ``num_computed_tokens`` from the ring's accepted counts.
+
+        Under run-ahead (``MAX_CONCURRENT_BATCHES > pp_size``) the scheduler
+        payload's counters assume every draft was accepted.  The built-in
+        correction (``update_num_computed_tokens_for_batch_change``) only sees
+        rows that were in the *immediately previous* batch -- with a deep queue
+        a request is scheduled roughly once every ``pp_size`` steps, so most
+        rows skip it and keep the optimistic value **on every rank, pp3
+        included**.  The ring entry a row verifies carries the number of tokens
+        the request's previous chunk actually appended (``rec[5]``), so keep a
+        per-request shadow of the corrected counter and advance it here:
+
+        * first decode chunk of a request: the payload value is the prompt
+          length (exact) -- adopt it as the shadow;
+        * later chunks: ``nc = shadow + nacc(entry)``.
+
+        The corrected value goes into the batch's CPU counter mirror (which the
+        kernel path copies verbatim), and the upstream kernel correction is
+        disabled for this step so the device counters come from these values.
+        """
+        rows = plan["rows"]
+        vals = plan["vals"]
+        shadow = state["shadow"]
+        cpu_t = self_.input_batch.num_computed_tokens_cpu_tensor
+        n_cap = int(cpu_t.shape[0])
+        fixed = 0
+        for rid, row_i in rows.items():
+            if row_i >= n_cap:
+                continue
+            rec = vals.get(rid)
+            if rec is None:
+                # Lost this chunk's entry: restart from the payload next time.
+                shadow.pop(rid, None)
+                continue
+            prev = shadow.get(rid)
+            if prev is None:
+                nc = int(cpu_t[row_i])
+            else:
+                nc = int(prev) + int(rec[5])
+            cpu_t[row_i] = nc
+            shadow[rid] = nc
+            fixed += 1
+        if _TRACE:
+            _trace(
+                "A",
+                f"step={int(getattr(self_, '_step5_tl_step', 0) or 0)} "
+                f"rows={len(rows)} fixed={fixed} "
+                + " ".join(
+                    f"{rid[-6:]}:{int(cpu_t[row_i])}"
+                    for rid, row_i in list(rows.items())[:6]
+                    if row_i < n_cap
+                ),
+            )
+        # The kernel chain cannot see skipped batches and our values are final
+        # for every row of this step; force the CPU->GPU copy branch.
+        self_.valid_sampled_token_count_gpu = None
+
+    orig_pi = NPUModelRunner._prepare_inputs
+    if not getattr(orig_pi, "_step5_shm_accept", False):
+
+        @wraps(orig_pi)
+        def _prepare_inputs(self, scheduler_output, num_scheduled_tokens):
+            # The correction block runs inside ``_prepare_inputs`` (before the
+            # input-id scatter), so the ring entry has to be resolved here
+            # rather than at ``_calc_spec_decode_metadata``; the wait is on the
+            # same pipeline dependency, just earlier, so the critical path is
+            # unchanged.  ``_apply_tokens`` then finds nothing pending.
+            plan = state.get("step")
+            if _ACCEPT and self.use_async_spec_decode:
+                # Our rebuilt counters are final for every row; keep the
+                # upstream kernel (whose prev-row mapping misses requests that
+                # skipped the previous batch) out of the way on every rank.
+                self.valid_sampled_token_count_gpu = None
+                if plan is not None:
+                    try:
+                        with _timer("shm_wait"):
+                            plan["wait_ms"] = _resolve(plan["pending"], plan["vals"])
+                        _apply_accept_correction(self, plan)
+                    except Exception:
+                        logger.exception("STEP5 shm accepted-count correction failed")
+            out = orig_pi(self, scheduler_output, num_scheduled_tokens)
+            if _TRACE_IDS:
+                # Diagnostic: the *device* num_computed_tokens each stage is
+                # about to feed the attention/RoPE path, plus the CPU token
+                # high-water mark; diff pp0..pp3 on (req, no) to see whether the
+                # stages agree.
+                try:
+                    nrs = int(self.input_batch.num_reqs)
+                    nc = self.num_computed_tokens[:nrs].to("cpu").tolist()
+                    nsn = self.input_batch.num_tokens_no_spec[:nrs]
+                    _trace(
+                        "NC",
+                        f"step={int(getattr(self, '_step5_tl_step', 0) or 0)} "
+                        + " ".join(
+                            f"{self.input_batch.req_ids[i][-6:]}:{int(nc[i])}/{int(nsn[i])}"
+                            for i in range(min(nrs, 8))
+                        ),
+                    )
+                except Exception:
+                    pass
+            return out
+
+        _prepare_inputs._step5_shm_accept = True  # type: ignore[attr-defined]
+        NPUModelRunner._prepare_inputs = _prepare_inputs
 
     _update_states._step5_shm_v2 = True  # type: ignore[attr-defined]
     NPUModelRunner._update_states = _update_states
