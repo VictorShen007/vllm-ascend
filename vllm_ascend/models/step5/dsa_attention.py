@@ -73,10 +73,11 @@ from vllm_ascend.worker.step5_csa_slot_manager import (
     CSAMetadata,
     CSASlotManager,
 )
+from vllm_ascend.models.step5.indexer_region_score import (
+    indexer_score_topk,
+)
 from vllm_ascend.models.step5.dsa_kernels import (
     _sync_host_ordering,
-    indexer_logits_paged,
-    topk_select_new,
 )
 from vllm_ascend.device.hardware_profile import (
     HardwareCapability,
@@ -871,21 +872,6 @@ class AscendStep5DSAImpl(AttentionImplBase[AscendStep5DSAMetadata]):
                 device=device,
                 dtype=torch.int32,
             )
-        # Sparse-attention score logits (decode/verify Triton indexer): stable
-        # max-capacity buffer so the graph-captured decode path never grows it
-        # past the bound capacity (the prefill path allocates fresh at live
-        # width, matching the reference _score_regions).
-        # With MTP, each request contributes (1 + num_speculative_tokens)
-        # query rows during decode/verify, so the bound capacity must scale by
-        # the same factor; sizing by max_num_seqs alone overflows as soon as
-        # num_reqs > max_num_seqs / (1 + num_speculative_tokens).
-        decode_rows = self.max_num_seqs * (1 + self.num_speculative_tokens)
-        self._get_dsa_tensor_buffer_at_least(
-            "sparse_decode_logits",
-            (self.num_kv_groups * decode_rows, self._max_regions),
-            device=device,
-            dtype=torch.float32,
-        )
         self._dsa_scratch_bound = True
 
     @staticmethod
@@ -1289,66 +1275,6 @@ class AscendStep5DSAImpl(AttentionImplBase[AscendStep5DSAMetadata]):
 
     # -- sparse attention ------------------------------------------------------
 
-    def _triton_indexer_ids(
-        self,
-        *,
-        summary_cache: AscendStep5SparseSummaryCache,
-        index_q: torch.Tensor,
-        weights: torch.Tensor,
-        block_table: torch.Tensor,
-        token_to_req: torch.Tensor,
-        q_positions: torch.Tensor,
-        width: int,
-        logits_name: str,
-        use_pool: bool,
-    ) -> torch.Tensor:
-        """Region selection via the Triton indexer (parity-pinned, 910B).
-
-        The aclnn ``IndexerRegionScore`` spins forever on 910B (AICore event
-        ring), so region scoring + causal top-k come from the Triton
-        ``indexer_logits_paged`` + ``topk_select_new`` chain --- the exact
-        route the rest of the tree pins in ``dsa_kernels``. Output matches the
-        fused indexer's contract: ``ids [G*rows, topk]`` int32 ascending
-        logical region ids, ``-1`` tail padding, current region NOT included
-        (the aclnn GBSA op appends/truncates it downstream).
-        """
-        groups = self.num_kv_groups
-        rows = int(index_q.shape[0])
-        if use_pool:
-            # Graph-captured decode/verify: stable bound pointer.
-            logits = self._get_dsa_tensor_buffer_at_least(
-                logits_name,
-                (groups * rows, max(width, 1)),
-                device=index_q.device,
-                dtype=torch.float32,
-            )
-        else:
-            # Prefill: fresh tensor at live history width (reference
-            # _score_regions parity), kept small to bound the score matrix.
-            logits = torch.zeros(
-                (groups * rows, max(width, 1)),
-                device=index_q.device,
-                dtype=torch.float32,
-            )
-        indexer_logits_paged(
-            index_q[:rows],
-            weights[:rows],
-            (
-                summary_cache.mean_cache
-                if _STEP5_MEAN_IS_BF16
-                else summary_cache.mean_cache.view(torch.float8_e4m3fn)
-            ),
-            block_table,
-            token_to_req,
-            out=logits,
-            summaries_per_page=int(summary_cache.summaries_per_page),
-        )
-        # Visible region count per row = current region id = pos // region_size;
-        # logits rows are group-major (g*rows+t) -> repeat lengths per group.
-        lengths = (q_positions[:rows] // self.region_size).to(torch.int32)
-        lengths = lengths.repeat(groups).contiguous()
-        return topk_select_new(logits, lengths, topk=self.topk_regions)
-
     def _forward_sparse_gqa_decode(
         self,
         *,
@@ -1378,30 +1304,24 @@ class AscendStep5DSAImpl(AttentionImplBase[AscendStep5DSAMetadata]):
         n = md.num_decodes
         groups = self.num_kv_groups
         seq_lens_i32 = d.seq_lens.to(torch.int32)
-        # Region selection via Triton indexer (parity-pinned, 910B). The
-        # aclnn IndexerRegionScore spins forever on 910B (AICore event ring),
-        # so region scoring + causal top-k come from the Triton
-        # ``indexer_logits_paged`` + ``topk_select_new`` chain --- the exact
-        # route the rest of the tree pins. Output matches the fused indexer's
-        # contract: ids [G*n, topk] int32 ascending logical region ids, -1
-        # tail padding, current region NOT included (the aclnn GBSA op
-        # appends/truncates it downstream).
+        # Region selection: the fused aclnn IndexerRegionScore (score + causal
+        # mask3 + top-k + ascending sort). Its contract: ids [G*rows, topk]
+        # int32 ascending logical region ids, -1 tail padding, current region
+        # NOT included (the aclnn GBSA op appends/truncates it downstream).
         cu_seq_lens = torch.arange(
             n + 1, device=index_q.device, dtype=torch.int32
         )
         positions = seq_lens_i32 - 1
-        ids = self._triton_indexer_ids(
-            summary_cache=summary_cache,
-            index_q=index_q[:n],
-            weights=weights[:n],
-            block_table=d.block_table,
-            token_to_req=torch.arange(
-                n, device=index_q.device, dtype=torch.int32
-            ),
-            q_positions=seq_lens_i32 - 1,
-            width=self._max_regions,
-            logits_name="sparse_decode_logits",
-            use_pool=True,
+        _scores, ids = indexer_score_topk(
+            index_q[:n],
+            weights[:n],
+            summary_cache.mean_cache,
+            d.block_table,
+            cu_seq_lens,
+            actual_kv_lengths=seq_lens_i32,
+            max_region_len=self._max_regions,
+            topk=self.topk_regions,
+            region_size=self.region_size,
         )
         out = gbsa_sparse_attention(
             query,
@@ -1468,29 +1388,23 @@ class AscendStep5DSAImpl(AttentionImplBase[AscendStep5DSAMetadata]):
         seq_lens = decode_md.seq_lens[:num_decodes]
         cu_seq_lens = md.query_start_loc[: num_decodes + 1]
         cu_seqlens_q = md.query_start_loc_int64[: num_decodes + 1]
-        actual_kv_lengths = seq_lens
-        # Region selection via Triton indexer (parity-pinned, 910B): the
-        # aclnn IndexerRegionScore spins forever on 910B (AICore event ring),
-        # so use the Triton indexer_logits_paged + topk_select_new chain.
-        # Each request contributes K consecutive rows, so token->req map is
-        # arange(total) // query_len. Output contract matches the fused
-        # indexer: ids [G*total, topk] int32 ascending, -1 padding, current
+        # Region selection: the fused aclnn IndexerRegionScore. Each request
+        # contributes K consecutive rows; the operator's per-token mask3
+        # bound floor((ctx + j)/region_size) keeps each row's current region
+        # out of top-k competition. Output contract matches the fused
+        # indexer: ids [G*total, topk] int32 ascending -1 padding, current
         # region NOT competing (appended by the aclnn GBSA op downstream).
-        ids = self._triton_indexer_ids(
-            summary_cache=summary_cache,
-            index_q=index_q[:total_tokens],
-            weights=weights[:total_tokens],
-            block_table=decode_md.block_table[:num_decodes],
-            token_to_req=(
-                torch.arange(
-                    total_tokens, device=index_q.device, dtype=torch.int32
-                )
-                // query_len
-            ),
-            q_positions=positions[:total_tokens].to(torch.int32),
-            width=self._max_regions,
-            logits_name="sparse_decode_logits",
-            use_pool=True,
+        actual_kv_lengths = seq_lens.to(torch.int32)
+        _scores, ids = indexer_score_topk(
+            index_q[:total_tokens],
+            weights[:total_tokens],
+            summary_cache.mean_cache,
+            decode_md.block_table[:num_decodes],
+            cu_seq_lens,
+            actual_kv_lengths=actual_kv_lengths,
+            max_region_len=self._max_regions,
+            topk=self.topk_regions,
+            region_size=self.region_size,
         )
         out = gbsa_sparse_attention(
             query,
@@ -1547,14 +1461,10 @@ class AscendStep5DSAImpl(AttentionImplBase[AscendStep5DSAMetadata]):
             torch.int32
         )
 
-        # Region selection via Triton indexer (parity-pinned, 910B): the
-        # aclnn IndexerRegionScore spins forever on 910B (AICore event ring),
-        # so use the Triton indexer_logits_paged + topk_select_new chain.
-        # mask3 bound floor((context_lens[n] + j)/region_size) is each token's
-        # own position // region_size, so the current region never competes
-        # for a slot; the aclnn GBSA op appends it and causally truncates it.
-        # Prefill: fresh logits at live history width, session entries map
-        # each token to its request via the paged block_table indices.
+        # Region selection: the fused aclnn IndexerRegionScore. mask3 bound
+        # floor((context_lens[n] + j)/region_size) is each token's own
+        # position // region_size, so the current region never competes for a
+        # slot; the aclnn GBSA op appends it and causally truncates it.
         cu_seq_lens = torch.cat(
             [
                 torch.zeros((1,), device=index_q.device, dtype=torch.int32),
@@ -1562,24 +1472,16 @@ class AscendStep5DSAImpl(AttentionImplBase[AscendStep5DSAMetadata]):
             ]
         )
         actual_kv_lengths = p.seq_lens[:num_reqs].to(torch.int32)
-        # Prefill row order is request-major (cu_seq_lens = query_start_loc):
-        # token index in [cu[n], cu[n+1]) belongs to request n.
-        # cu_seq_lens = [0, s1, s2, ...] (num_reqs+1 entries); diff gives the
-        # num_reqs per-request query counts directly (no prepend needed).
-        token_to_req = torch.repeat_interleave(
-            torch.arange(num_reqs, device=index_q.device, dtype=torch.int32),
-            torch.diff(cu_seq_lens).to(torch.int64),
-        )
-        ids = self._triton_indexer_ids(
-            summary_cache=summary_cache,
-            index_q=index_q[:num_query_tokens],
-            weights=weights[:num_query_tokens],
-            block_table=p.block_table[:num_reqs],
-            token_to_req=token_to_req,
-            q_positions=q_positions,
-            width=width,
-            logits_name="sparse_prefill_logits",
-            use_pool=False,
+        _scores, ids = indexer_score_topk(
+            index_q[:num_query_tokens],
+            weights[:num_query_tokens],
+            summary_cache.mean_cache,
+            p.block_table[:num_reqs],
+            cu_seq_lens,
+            actual_kv_lengths=actual_kv_lengths,
+            max_region_len=width,
+            topk=self.topk_regions,
+            region_size=self.region_size,
         )
         out = gbsa_sparse_attention(
             query,
