@@ -27,7 +27,9 @@ scripts/
 │   ├── hf-config/config.json           # --hf-config-path 模型配置（已入库）
 │   ├── pp4_eager.sh                    # eager 模式（无图）
 │   ├── pp4_piecewise.sh                # PIECEWISE 图模式
-│   └── pp4_full_decode_only.sh         # FULL_DECODE_ONLY 图模式（decode 全图，性能推荐）
+│   ├── pp4_full_decode_only.sh         # FULL_DECODE_ONLY 图模式 PP=4/TP=4（decode 全图，性能推荐）
+│   └── dp2_pp2_tp4_full_decode_only.sh # FULL_DECODE_ONLY 图模式 PP=2/DP=2/TP=4（EP=8，
+│                                       #   25_pp2_tp4_dp2 战场定版口径，Decode ITL 优化主战场）
 └── benchmark/
     ├── benchmark_prefill_tps.sh        # Prefill 吞吐压测
     ├── benchmark_decode_tps.sh         # Decode ITL/TPS 压测
@@ -77,13 +79,17 @@ bash scripts/start/pp4_piecewise.sh
 # 开 MTP 投机推理（0=关 / 1=K1 / 3=K3）
 MTP=3 bash scripts/start/pp4_full_decode_only.sh
 
+# PP=2/DP=2/TP=4 形态（EP=8，25_pp2_tp4_dp2 战场 Decode ITL 优化口径）
+MTP=3 bash scripts/start/dp2_pp2_tp4_full_decode_only.sh
+
 # 可覆盖参数
 PORT=8000 GMU=0.95 MBT=16384 MAXLEN=131072 MTP=3 bash scripts/start/pp4_full_decode_only.sh
 ```
 
 - 服务就绪标志：日志出现 `Application startup complete` / `HTTP server started`
 - 停止服务：`pkill -f "vllm serve"; pkill -f "VLLM::"`（脚本重跑时也会自动清理）
-- 日志：`$LOG_DIR/step5_pp4tp4_<mode>_ws_mtp<N>_<时间戳>.log`
+- 日志：`$LOG_DIR/step5_pp4tp4_<mode>_ws_mtp<N>_<时间戳>.log`；
+  dp2_pp2_tp4 形态为 `$LOG_DIR/step5_pp2dp2_fdo_mtp<N>_<时间戳>.log`
 
 ## 功能验证用例（启动后）
 
@@ -126,7 +132,8 @@ bash scripts/benchmark/benchmark_decode_tps.sh 32 16384 1024
    eager 模式容量以 boot 日志为准。`bs × (input_len + output_len)` 超出可用 KV 时
    vLLM 自动分波/抢占，报告为聚合吞吐口径（如 bs32×16K/out1K 需 557,056 tokens，
    FDO 实测容量下可单波容纳）
-2. **图模式脚本不可用于 eager**：`CAPTURE_RELAXED`/`PATCH_TRITON_CAPTURE` 等图模式配方仅后两个脚本携带；eager 脚本为纯净 eager 配置
+2. **图模式脚本不可用于 eager**：`CAPTURE_RELAXED`/`PATCH_TRITON_CAPTURE` 等图模式配方仅三个图模式脚本携带；`pp4_eager.sh` 为纯净 eager 配置（dp2_pp2_tp4 脚本带 `EAGER=1` 覆盖可临时切 eager 口径，但 env 配方仍为图模式口径）
+2a. **dp2_pp2_tp4 形态专项**：`VLLM_PP_LAYER_PARTITION=46,46`（92 层对半切）；`GMU` 默认 0.90（tp4 KV/rank 比 tp8 紧，OOM 则降 0.85）；`MM_FUSION=1` 可开 MM allReduce 融合（EXP13/14 A/B 有 Decode TPS 收益但 Accept 波动未归因，暂默认关）；`PROFILE_DIR=<dir>` 可挂 torch profiler（EXP11 trace 抓取链路）
 3. **融合核开关固定为 0**（INDEXER/QK_NORM_ROPE/SWIGLU_BLOCK_M）：3.2.2 定版口径全部走非融合路径，勿随意打开（历史上有乱码/崩溃前科，详见 vllm-ascend 内注释）
 4. **max-num-batched-tokens=16384**：Prefill 分块粒度，与 benchmark 脚本内 `MAX_NUM_BATCHED_TOKENS` 保持一致
 5. benchmark 脚本内的 `NUM_KV_CACHE` 为 KV 守卫用的容量估计（Ascend 无 /server_info
