@@ -37,7 +37,10 @@ TP=${TP:-4}
 PP=${PP:-4}
 # S7-1 TP-MoE：STEP5_EP=0 = 不传 --enable-expert-parallel，路由专家按 TP 切分。
 EP=${STEP5_EP:-0}
-ADDCFG=${ADDCFG:-}
+# 11-26 默认开：shared expert 走独立 stream，与 routed experts 重叠
+# （bs16/16K decode 实测 ITL p50 −1.5ms；prefill 门禁 15,23x–15,24x 仍过）。
+# 关掉：`ADDCFG=` 显式置空（用 ${ADDCFG-} 而不是 ${ADDCFG:-}，空串算显式）。
+ADDCFG=${ADDCFG-'{"multistream_overlap_shared_expert": true}'}
 ADDCFG_ARG=()
 [ -n "$ADDCFG" ] && ADDCFG_ARG=(--additional-config "$ADDCFG")
 ASYNC_ARG=()
