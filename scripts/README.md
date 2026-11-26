@@ -44,6 +44,8 @@ scripts/
     serve_step5_mtp3.sh        ★ 标准起服（MODE=graph|eager|piecewise；TP/PP/MTP/env 可覆盖）
     start_only.sh              只起服 + 等 health（自己控请求）
     start_gate.sh              起服 + 只跑 prefill 门禁（快速判回归）
+    dp2_pp2_tp4_full_decode_only.sh
+                               上游 3.2.2 新增：PP2×DP2×TP4 形态（EP8）
     hf-config/config.json      标准 hf-config
   benchmark/
     clean_round.sh             ★ 干净停服 + 标准全量轮（起服→n=16→prefill+decode bs16）
@@ -51,6 +53,7 @@ scripts/
     bench_baseline_mtp3.sh     prefill + decode 全量（warmup + 3 轮 + accept 交叉校验）
     benchmark_decode_tps.sh    decode-only（A/B 用，~10 min）
     bench_prefill_gate.sh      纯 prefill 门禁（bs16/bs32）
+    benchmark_prefill_tps.sh   上游 3.2.2 新增：prefill 批量扫描
     step5_benchmark_pd_tps.py  压测 harness（流式 + return_token_ids 精确计数）
     step5_flops_calculator.py  MFU 计算器
   accuracy/
@@ -60,6 +63,17 @@ scripts/
     compare_greedy_outputs.py  两次 dump 逐条对比
   setup/                       CANN 自定义算子安装包、skill.md
 ```
+
+### 1.1 上游 3.2.2 新增脚本
+
+- `scripts/start/dp2_pp2_tp4_full_decode_only.sh`：PP=2 / DP=2 / TP=4，EP=8，
+  `VLLM_PP_LAYER_PARTITION=46,46`，`GMU` 默认 0.90；是上游 25_pp2_tp4_dp2 战场的
+  decode ITL 优化口径。本轮 16 卡标准验收仍以 `serve_step5_mtp3.sh`（PP4×TP4）为准，
+  这个形态没有在本轮重新跑过全量门禁。
+- `scripts/benchmark/benchmark_prefill_tps.sh`：上游 prefill 批量扫描脚本。本目录的
+  prefill 门禁仍用 `bench_prefill_gate.sh`（bs16 / 门禁 15,078），两者口径不同，不要混用。
+- `scripts/setup/`：CANN 自定义算子安装包与环境组装 skill，首次使用按
+  `scripts/setup/skill.md` 执行。
 
 ## 2. 快速开始
 
@@ -127,6 +141,8 @@ reject_sample OOB/MTP=1 修复、CSA prefill 两件（prefill 门禁的唯一来
 - **确认 worker 是否收到某个 env**：用起服日志里的哨兵
   `[STEP5_INDEXER] fused_rw=...`、`[STEP5_MMAR] ... enabled`、`[TRITON_CAPTURE_UPPICK] ...`；
   `setproctitle` 会让 `/proc/<pid>/environ` 不可读，别用 /proc 判断。
+- **图模式脚本不能当 eager 用**：`CAPTURE_RELAXED` / `PATCH_TRITON_CAPTURE` 只在
+  `serve_step5_mtp3.sh` 的 graph 模式里携带；要 eager 口径用 `MODE=eager`，不要手工拼 env。
 - 32 并发短 prompt 的崩溃（PP intermediate copy）已由上游 `799ed2d` 修复（MTP scratch
   按 `1+K` 扩容），本仓已含等价实现。
 
@@ -135,3 +151,6 @@ reject_sample OOB/MTP=1 修复、CSA prefill 两件（prefill 门禁的唯一来
 - 团队 3.2.2 线的融合终验（2026-11-17）：eager prefill bs32 mtp0=15,426 / mtp3=15,119；
   FDO mtp3 decode ITL p50=108.8 ms。那是他们启动配置的口径，与本目录的标准脚本不同，
   数字不可直接对比。
+- 上游 dp2/pp2/tp4 形态（2026-11-26）：FDO 图模式 KV 实测 655,317 tokens；
+  bs32×16K/out1K 需 557,056 tokens，可单波容纳。该口径与本目录的 PP4×TP4 标准轮
+  不可直接互比。
