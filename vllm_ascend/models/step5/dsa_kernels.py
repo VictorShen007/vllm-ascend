@@ -781,7 +781,7 @@ def _prepare_indexer_cache(
     stride_page, stride_region, stride_dim, stride_table_row, stride_table_col,
     SUMMARIES_PER_PAGE: tl.constexpr, PROXY_DIM: tl.constexpr,
     HAS_CACHE: tl.constexpr, BLOCK_R: tl.constexpr, BLOCK_D: tl.constexpr,
-    SKIP_DEAD: tl.constexpr,
+    SKIP_DEAD: tl.constexpr, TILES: tl.constexpr = 1, PROBE_MODE: tl.constexpr = 1,
 ):
     """Gather logical pages and widen once, before the persistent CV kernel.
 
@@ -789,32 +789,85 @@ def _prepare_indexer_cache(
     region 上界（128k/8 = 16384），而一次 decode 只有 ``context_len/8`` 个 region
     有效（16K 上下文 = 2048，即 87.5% 的 tile 是 dead）。dead tile 上唯一的工作是
     一次 bf16 零写，但 grid 有 1024 个 program、910B 每个 program 的固定开销
-    ~50us —— 整 kernel 实测 195–212us。改成先做一次**标量**页表探测（每个 64 行
-    tile 跨 4 个页），整 tile 全 dead 时只补 ``key_valid = 0`` 就退出：
-    实测 195 → 62us，live 行与 key_valid **逐位一致**。
+    ~50us —— 整 kernel 实测 195–212us。改成先做一次页表探测，整 tile 全 dead 时
+    只补 ``key_valid = 0`` 就退出：实测 195 → 62us。
+
+    11-26（图模式下的 program 数优化）：in-graph 该 kernel 仍占 174us/次 × 6 层
+    × 4 stage = 4.0ms/ITL。in-graph 的成本几乎全是 **program 调度**（4096 个
+    program，87.5% 只做探测就退出），与真实搬运量无关。两处改动：
+      1. ``TILES``：一个 program 串行处理 TILES 个 tile，grid 按比例缩小
+         （4096 → 1024），探测总量不变，但 program 数 / 波次降到 1/4。
+      2. 探测从 ``BLOCK_R/SPP`` 次**串行标量 load**（互相依赖的 any_live 链）
+         改成**一次向量 load + 一次 lane 内 reduce**，单 program 延迟从
+         ~8 次 GM 往返降到 1 次。
+    两种改法都**逐位一致**（microbench 对拍 live 行 + key_valid 全等）。
 
     dead 行的 ``prepared_cache`` 此时是未初始化内存，但消费端 ``_indexer_logits_kernel``
     用 ``key_ok``（= ``key_valid != 0``）在 store 时 ``tl.where`` 选 0，不参与任何
     可见输出；``topk_select_new`` 只读 ``lengths`` 之前的列。
     """
     if SKIP_DEAD:
-        # 早退条件必须是 **标量** 且只依赖一次小 load：`tl.sum(live) > 0` 的写法
-        # 在 910B 上要多花 ~40us（1024 个 program 的跨 lane reduce + 分支）。
         req = tl.program_id(1)
-        start = tl.program_id(0) * BLOCK_R
-        rows = start + tl.arange(0, BLOCK_R)
-        col_base = start // SUMMARIES_PER_PAGE
-        any_live = 0
-        for off in tl.static_range(BLOCK_R // SUMMARIES_PER_PAGE):
-            # block_table 的列数可能小于 padded_rows/SUMMARIES_PER_PAGE；越界列
-            # 夹回最后一列（最坏只是把 tile 当 live、走完整 body，结果仍正确）。
-            col = tl.maximum(tl.minimum(col_base + off, block_table_cols - 1), 0)
+        # ``PROBE_MODE``：dead-tile 早退的探测形态（见 kernel docstring）。
+        #   1 = 每 tile 一次向量 load（默认；in-graph 实测 prep 174→130us）
+        #   2 = 一个 program 的 TILES 个 tile 一次 load（4096→512 program；
+        #       实测 156us，更差：live body 在 program 内串行 8 份）
+        #   0 = 每 tile 的串行标量链（原始写法）
+        live_any = tl.zeros((TILES,), tl.int32)
+        if PROBE_MODE == 2:
+            ncol: tl.constexpr = BLOCK_R // SUMMARIES_PER_PAGE
+            span = tl.arange(0, TILES * ncol)
+            first_col = (tl.program_id(0) * TILES * BLOCK_R) // SUMMARIES_PER_PAGE
+            # block_table 的列数可能小于 padded_rows/PP；越界列夹回最后一列
+            # （最坏只是把 tile 当 live、走完整 body，结果仍正确）。
+            col = tl.maximum(tl.minimum(first_col + span, block_table_cols - 1), 0)
             page = tl.load(
                 block_table_ptr + req.to(tl.int64) * stride_table_row
                 + col.to(tl.int64) * stride_table_col,
             )
-            any_live = any_live | (page >= 0).to(tl.int32)
-        if (any_live > 0) & (start < seq_k) & HAS_CACHE:
+            live_any = tl.max(
+                tl.reshape((page >= 0).to(tl.int32), (TILES, ncol)), axis=1
+            )
+        for ti in tl.static_range(TILES):
+            start = (tl.program_id(0) * TILES + ti) * BLOCK_R
+            rows = start + tl.arange(0, BLOCK_R)
+            col_base = start // SUMMARIES_PER_PAGE
+            if PROBE_MODE == 2:
+                any_live = tl.sum(
+                    tl.where(tl.arange(0, TILES) == ti, live_any, 0)
+                )
+            elif PROBE_MODE == 1:
+                offs = tl.arange(0, BLOCK_R // SUMMARIES_PER_PAGE)
+                col = tl.maximum(tl.minimum(col_base + offs, block_table_cols - 1), 0)
+                page = tl.load(
+                    block_table_ptr + req.to(tl.int64) * stride_table_row
+                    + col.to(tl.int64) * stride_table_col,
+                )
+                any_live = tl.max((page >= 0).to(tl.int32))
+            else:
+                any_live = 0
+                for off in tl.static_range(BLOCK_R // SUMMARIES_PER_PAGE):
+                    col = tl.maximum(tl.minimum(col_base + off, block_table_cols - 1), 0)
+                    page = tl.load(
+                        block_table_ptr + req.to(tl.int64) * stride_table_row
+                        + col.to(tl.int64) * stride_table_col,
+                    )
+                    any_live = any_live | (page >= 0).to(tl.int32)
+            if (any_live > 0) & (start < seq_k) & HAS_CACHE:
+                _prepare_indexer_cache_tile(
+                    cache_ptr, block_table_ptr, prepared_ptr, valid_ptr,
+                    req, rows, seq_k, padded_rows, block_table_cols,
+                    stride_page, stride_region, stride_dim, stride_table_row, stride_table_col,
+                    SUMMARIES_PER_PAGE=SUMMARIES_PER_PAGE, PROXY_DIM=PROXY_DIM,
+                    HAS_CACHE=HAS_CACHE, BLOCK_D=BLOCK_D,
+                )
+            else:
+                tl.store(valid_ptr + req.to(tl.int64) * padded_rows + rows,
+                         tl.zeros((BLOCK_R,), tl.int32), mask=rows < padded_rows)
+    else:
+        req = tl.program_id(1)
+        for ti in tl.static_range(TILES):
+            rows = (tl.program_id(0) * TILES + ti) * BLOCK_R + tl.arange(0, BLOCK_R)
             _prepare_indexer_cache_tile(
                 cache_ptr, block_table_ptr, prepared_ptr, valid_ptr,
                 req, rows, seq_k, padded_rows, block_table_cols,
@@ -822,19 +875,6 @@ def _prepare_indexer_cache(
                 SUMMARIES_PER_PAGE=SUMMARIES_PER_PAGE, PROXY_DIM=PROXY_DIM,
                 HAS_CACHE=HAS_CACHE, BLOCK_D=BLOCK_D,
             )
-        else:
-            tl.store(valid_ptr + req.to(tl.int64) * padded_rows + rows,
-                     tl.zeros((BLOCK_R,), tl.int32), mask=rows < padded_rows)
-    else:
-        req = tl.program_id(1)
-        rows = tl.program_id(0) * BLOCK_R + tl.arange(0, BLOCK_R)
-        _prepare_indexer_cache_tile(
-            cache_ptr, block_table_ptr, prepared_ptr, valid_ptr,
-            req, rows, seq_k, padded_rows, block_table_cols,
-            stride_page, stride_region, stride_dim, stride_table_row, stride_table_col,
-            SUMMARIES_PER_PAGE=SUMMARIES_PER_PAGE, PROXY_DIM=PROXY_DIM,
-            HAS_CACHE=HAS_CACHE, BLOCK_D=BLOCK_D,
-        )
 
 
 @triton.jit
@@ -1331,6 +1371,33 @@ def _sync_host_ordering() -> None:
         torch.npu.synchronize()
 
 
+# 11-26: ``F.pad`` lowers to aclnn ``ConstantPadNd`` = MemSet + PadV3, which on
+# 910B costs ~20-55us even for a 6 KiB row pad (measured: 14.7 + 29.8 + 5.5 +
+# 3.8us per DSA layer in the pre-indexer path). The pad tail is always zeros
+# and only ever read as garbage that the scoring kernel masks away, so keep one
+# zeroed buffer per shape and copy just the payload: one ~3us copy instead of
+# the MemSet+PadV3 pair. Bit-identical (the tail stays zero). Large batches
+# (prefill) keep ``F.pad`` so the per-shape cache cannot grow with live shapes.
+_PAD_ROW_BUF: dict = {}
+
+
+def _pad_tail_zero_buffer(src2d: torch.Tensor, pad_rows: int) -> torch.Tensor:
+    if pad_rows <= 0:
+        return src2d
+    n = int(src2d.shape[0])
+    if n > 256 or os.environ.get("VLLM_STEP5_PAD_ZERO_BUF", "1") == "0":
+        return torch.nn.functional.pad(src2d, (0, 0, 0, pad_rows))
+    key = (n, int(src2d.shape[1]), pad_rows, src2d.dtype, src2d.device)
+    buf = _PAD_ROW_BUF.get(key)
+    if buf is None:
+        buf = torch.zeros(
+            (n + pad_rows, int(src2d.shape[1])), dtype=src2d.dtype, device=src2d.device
+        )
+        _PAD_ROW_BUF[key] = buf
+    buf[:n].copy_(src2d)
+    return buf
+
+
 def indexer_logits_paged(
     index_q: torch.Tensor,
     weights: torch.Tensor,
@@ -1436,10 +1503,15 @@ def indexer_logits_paged(
             weights = torch.nn.functional.pad(weights, (0, compute_heads - heads_per_group))
         extra_rows = block_m - compute_heads
         if extra_rows:
-            index_q = torch.nn.functional.pad(
-                index_q.reshape(-1, compute_dim), (0, 0, 0, extra_rows),
+            # 11-26: the kernel over-reads up to BLOCK_H rows past the last
+            # token, so the tail rows must exist and be zero; they never carry
+            # real data. Copy into a zeroed buffer instead of ConstantPadNd.
+            index_q = _pad_tail_zero_buffer(
+                index_q.reshape(-1, compute_dim), extra_rows
             )
-            weights = torch.nn.functional.pad(weights.reshape(-1), (0, extra_rows))
+            weights = _pad_tail_zero_buffer(
+                weights.reshape(-1, 1), extra_rows
+            ).reshape(-1)
     else:
         # 950 (upstream): uint8 byte-view padding, verbatim.
         if compute_heads != heads_per_group or compute_dim != proxy_dim:
@@ -1472,14 +1544,30 @@ def indexer_logits_paged(
     )
     # S1: pads → prepare_cache 边界（910B2C 同流任务可并发）
     _sync_host_ordering()
-    _prepare_indexer_cache[(triton.cdiv(padded_rows, _PREP_BLOCK_R), num_requests)](
+    # 11-26: one program walks _PREP_TILES tiles -> grid shrinks by that factor.
+    # In-graph measurement (2 min decode, per-op avg): TILES=1 probe-scalar
+    # 177us / TILES=4 probe-vec 130us / TILES=8 probe-batch 156us.
+    _prep_tiles = max(1, int(os.environ.get("VLLM_STEP5_PREP_TILES", "4") or "1"))
+    _lanes = _PREP_BLOCK_R // int(summaries_per_page)
+    _lanes_pow2 = _lanes > 0 and (_lanes & (_lanes - 1)) == 0
+    _tiles_pow2 = (_prep_tiles & (_prep_tiles - 1)) == 0
+    _mode = os.environ.get("VLLM_STEP5_PREP_PROBE", "tile")
+    if _mode == "batch" and _lanes_pow2 and _tiles_pow2:
+        _probe_mode = 2
+    elif _mode != "scalar" and _lanes_pow2:
+        _probe_mode = 1
+    else:
+        _probe_mode = 0
+    _prepare_indexer_cache[
+        (triton.cdiv(padded_rows, _PREP_BLOCK_R * _prep_tiles), num_requests)
+    ](
         mean_cache, block_table, prepared_cache, key_valid,
         seq_k, padded_rows, int(block_table.shape[1]),
         mean_cache.stride(0), mean_cache.stride(1), mean_cache.stride(3),
         block_table.stride(0), block_table.stride(1),
         SUMMARIES_PER_PAGE=int(summaries_per_page), PROXY_DIM=proxy_dim,
         HAS_CACHE=mean_cache.shape[0] > 0, BLOCK_R=_PREP_BLOCK_R, BLOCK_D=block_d,
-        SKIP_DEAD=_INDEXER_PREP_SKIP,
+        SKIP_DEAD=_INDEXER_PREP_SKIP, TILES=_prep_tiles, PROBE_MODE=_probe_mode,
         compile_mode = "simd",
     )
     # S1: prepare_cache → segments hand-off（910B2C same-stream overlap）
@@ -2898,7 +2986,17 @@ DECODE_PHYS_SHIFT = tl.constexpr(32)
 
 # Fused causal mask threshold. Below this the generic torch chain is cheaper
 # (launch dominates); the prefill matrix (16384 x 2047 fp32) is ~16x above it.
-_MASK_FUSE_MIN_ELEMS = 1 << 20
+#
+# 11-26: decode/verify is *below* the old 1<<20 gate (16 rows x 16384 cols
+# fp32 = 262144 elems) and therefore ran the eager chain
+# ``aclnnArange -> Cast -> aclnnGeTensor -> InplaceMaskedFillScalar`` =
+# 55.5us per DSA layer (5.9 calls/step x 4 stage = 1.3ms of ITL). The fused
+# single-pass kernel is bit-identical (same ``tl.where(col < length)`` write)
+# and costs one launch over the same 1 MiB, so the gate is lowered to cover
+# decode. Set ``VLLM_STEP5_MASK_FUSE_MIN_ELEMS=1048576`` for the old behaviour.
+_MASK_FUSE_MIN_ELEMS = int(
+    os.environ.get("VLLM_STEP5_MASK_FUSE_MIN_ELEMS", str(1 << 16)) or (1 << 16)
+)
 
 
 @triton.jit
