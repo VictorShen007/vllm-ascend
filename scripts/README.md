@@ -3,16 +3,19 @@
 本目录是 Step5 在 **910B2C ×16（TP4 × PP4）** 上的标准启动与压测脚本，目标是让同事
 拿同一份代码 / 同一个 config 直接复现我们的数字。
 
-- 适用代码：`vllm-ascend` 本仓 + 配套 `vllm`（`dev_0.27.0_step5` 线）。
+- 适用代码：`vllm-ascend` 本仓 + 配套 `vllm` 的 `liuyuqing/step5-decode-merge` 分支
+  （含 `STEP5_PP_PARTITION_FILE` 文件通道）。**两仓必须成对使用**：团队
+  `dev_0.27.0_step5` 还没有这个提交，只换 vllm 会让分区文件被忽略、退回均分。
 - 适用版本：**triton-ascend 3.2.2**（定版；3.6.0 已弃用）。本仓的 3.2.2 捕获修复在
   `vllm_ascend/patch/platform/patch_step5_triton_capture.py`（3.6 下自动 no-op，
   回退开关 `VLLM_STEP5_TRITON_CAPTURE_PATCH=0`）。
 - 标准口径：**bs16 / input 16K / output 1K / MTP K=3 / FULL_DECODE_ONLY 图模式**；
   每轮之间必须重启服务（服务老化明显，单轮噪声 ±1.5 ms）。
-- **基线（2026-11-23 合入 3.2.2 线后的实测）**：
-  prefill **15,177 TPS**（门禁 15,078）、ITL **72/72/74/89 ms**、decode **860 TPS**、
-  accept **2.88**、KV 360,157、`cap_check --n 16` = 15/16。
-  3.6 对照：71/71/73/89 ms、876 TPS、15,095 TPS。
+- **基线（2026-11-26，11-26 五项改动后）**：ITL p50 **69.6 ms**（4 轮中位
+  68.90/69.30/69.92/70.23）、prefill **15,195–15,210 TPS**（门禁 15,078）、
+  `cap_check --n 16` = **16/16**、KV 356,161。
+- 3.2.2 合入点（2026-11-23）：prefill 15,177、ITL 72/72/74/89、decode 860、
+  accept 2.88、KV 360,157；3.6 对照 71/71/73/89、876 TPS、15,095 TPS。
 
 ## 0. 前置条件
 
@@ -34,6 +37,21 @@
    机器相关路径覆盖：
    `STEP5_MODEL`（权重）、`STEP5_VENDOR`/`STEP5_ASCEND_HOME`（CANN）、`STEP5_VENV`、
    `STEP5_HF_CONFIG`、`STEP5_LOG_DIR`、`STEP5_OUT_DIR`。
+
+### 0.1 两仓配对（同事验证时按这个快照）
+
+| 仓 | 分支 | 验证快照 |
+|---|---|---|
+| vllm-ascend | `liuyuqing/step5-decode-merge` | 本分支 head（PR #18） |
+| vllm | `liuyuqing/step5-decode-merge` | `3827661`（PP 分区文件通道 + summary-layout tile） |
+
+只换其中一边会出现：vllm 侧缺 `STEP5_PP_PARTITION_FILE` ⇒ 分区文件被忽略、退回均分；
+vllm-ascend 侧缺 11-26 改动 ⇒ indexer prep / mask / pad 仍是旧路径，ITL 回到约 72.6 ms。
+
+本目录的 serve 脚本用 venv 里的 editable 安装（`pip install -e` 会生成
+`vllm/_version.py`，版本按 dev 串走）。如果改用 `PYTHONPATH` 直接注入源码、没有
+`_version.py`，必须 `export VLLM_VERSION=0.27.0`，否则版本分派会落到错误分支；
+两种装法二选一，不要混用。
 
 ## 1. 目录结构
 
@@ -69,11 +87,14 @@ scripts/
 - `scripts/start/dp2_pp2_tp4_full_decode_only.sh`：PP=2 / DP=2 / TP=4，EP=8，
   `VLLM_PP_LAYER_PARTITION=46,46`，`GMU` 默认 0.90；是上游 25_pp2_tp4_dp2 战场的
   decode ITL 优化口径。本轮 16 卡标准验收仍以 `serve_step5_mtp3.sh`（PP4×TP4）为准，
-  这个形态没有在本轮重新跑过全量门禁。
+  这个形态没有在本轮重新跑过全量门禁。脚本里的 `/workspace/...` 和模型路径是上游
+  机器写法，换机要改 `MODEL_PATH` 和 `PYTHONPATH`。
 - `scripts/benchmark/benchmark_prefill_tps.sh`：上游 prefill 批量扫描脚本。本目录的
   prefill 门禁仍用 `bench_prefill_gate.sh`（bs16 / 门禁 15,078），两者口径不同，不要混用。
-- `scripts/setup/`：CANN 自定义算子安装包与环境组装 skill，首次使用按
-  `scripts/setup/skill.md` 执行。
+- `scripts/setup/`：CANN 自定义算子安装包与环境组装 skill。`skill.md` 是**上游
+  3.2.2 线**的说明（`tzg_full_decode_only` / `/workspace` / PYTHONPATH 注入），
+  与本分支的 editable venv + `serve_step5_mtp3.sh` 是两种装法；按本 README 走时
+  不要照抄其中的分支名和路径，二选一，不要混用。
 
 ## 2. 快速开始
 
@@ -109,6 +130,8 @@ python3 scripts/accuracy/compare_greedy_outputs.py /tmp/a.json /tmp/b.json
 - prefill 门禁线：**bs16 ≥ 15,078 TPS**；变化 < −2% 视为回归（±1.5% 属噪声）。
 - accept 用服务日志 `SpecDecoding metrics` 做交叉校验（`bench_baseline_mtp3.sh` 自动算）。
 - 只测 bs16（bs32 已结案，用户 2026-11-19 决定）。
+- 脚本里的 `STEP5_NUM_KV_CACHE` 默认 **1,595,511** 只作容量守卫，不是实际 KV；换机后
+  按启动日志的 `GPU KV cache size` 覆盖，否则可能误判容量或让 harness 分波。
 
 ## 4. 默认开关与实测负结果
 

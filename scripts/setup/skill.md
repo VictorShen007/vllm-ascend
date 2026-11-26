@@ -9,6 +9,12 @@ description: 从零组装 Step5 vLLM 运行环境（2026-11-16 仓内自包含�
 > 差异：**所有部署产物已随 vllm-ascend 仓保存**（GBSA 算子、hf-config），
 > 启动/benchmark 脚本全部使用仓相对路径，组装环境零外部路径依赖。
 > 仓根目录约定：`/workspace/vllm-ascend`（下文 `$REPO`）。详细战役档案见原文档。
+>
+> **适用性说明（2026-11-26）**：本文件是**上游 3.2.2 线**（`tzg_full_decode_only`）的
+> 环境组装说明，使用 `/workspace` 双仓 + `PYTHONPATH` 注入。本分支
+> `liuyuqing/step5-decode-merge` 的标准起服/压测走 `scripts/README.md` 的 editable
+> venv 路径；两仓必须成对，vllm 侧要带 `STEP5_PP_PARTITION_FILE` 提交。不要把这里的
+> 分支名和 `/workspace` 路径直接套到本分支。
 
 ## 0. 结论速览
 
