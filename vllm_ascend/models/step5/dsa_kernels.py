@@ -775,6 +775,72 @@ def _prepare_indexer_cache_tile(
 
 
 @triton.jit
+def _prepare_indexer_cache_tile_paged(
+    cache_ptr, block_table_ptr, prepared_ptr, valid_ptr,
+    req, start, seq_k, padded_rows, block_table_cols,
+    stride_page, stride_region, stride_dim, stride_table_row, stride_table_col,
+    SUMMARIES_PER_PAGE: tl.constexpr, PROXY_DIM: tl.constexpr,
+    HAS_CACHE: tl.constexpr, BLOCK_R: tl.constexpr, BLOCK_D: tl.constexpr,
+    I64: tl.constexpr,
+):
+    """``_prepare_indexer_cache_tile`` with one page per static iteration.
+
+    11-28：一个 ``BLOCK_R`` 行 tile 只碰 ``BLOCK_R // SPP`` 个页，每页的
+    ``SPP*BLOCK_D`` 个元素在 cache 里连续（stride_region == PROXY_DIM ==
+    BLOCK_D 时整页连续）。旧写法把页号摊到 BLOCK_R 行上，按 (row, dim) 共
+    BLOCK_R*BLOCK_D 条 lane 逐条算 int64 地址并做一次 ``rows % SPP``；in-graph
+    实测 aiv_scalar_ratio=0.64、176us/次。这里页号只出现在 static 循环的标量
+    里，页内 [SPP, BLOCK_D] 是纯仿射块，向量核按整页发 load/store；写回与
+    valid 语义和旧路径逐位相同（dead 行仍写 0）。
+
+    ``I64``：host 侧按元素偏移上界选 int32/int64；两个缓冲的最大偏移都在
+    2^31 内时用 int32，省 UB 与标量运算，否则退回 int64。
+    """
+    NPAGE: tl.constexpr = BLOCK_R // SUMMARIES_PER_PAGE
+    col_base = start // SUMMARIES_PER_PAGE
+    req_off_valid = req.to(tl.int64) * padded_rows
+    reg = tl.arange(0, SUMMARIES_PER_PAGE)
+    dims = tl.arange(0, BLOCK_D)
+    dim_mask = dims < PROXY_DIM
+    for p in tl.static_range(NPAGE):
+        raw_col = col_base + p
+        col_ok = raw_col < block_table_cols
+        col = tl.maximum(tl.minimum(raw_col, block_table_cols - 1), 0)
+        page = tl.load(
+            block_table_ptr + req.to(tl.int64) * stride_table_row
+            + col.to(tl.int64) * stride_table_col,
+        )
+        page_ok = col_ok & (page >= 0) & HAS_CACHE
+        if I64:
+            base = tl.where(page_ok, page, 0).to(tl.int64) * stride_page
+            off_region = reg.to(tl.int64) * stride_region
+            off_dim = dims.to(tl.int64) * stride_dim
+        else:
+            base = tl.where(page_ok, page, 0).to(tl.int32) * stride_page
+            off_region = reg.to(tl.int32) * stride_region
+            off_dim = dims.to(tl.int32) * stride_dim
+        row_ok = page_ok & (reg >= 0)
+        values = tl.load(
+            cache_ptr + base + off_region[:, None] + off_dim[None, :],
+            mask=row_ok[:, None] & dim_mask[None, :],
+            other=0.0,
+        ).to(tl.bfloat16)
+        rows = start + p * SUMMARIES_PER_PAGE + reg
+        tl.store(
+            prepared_ptr
+            + (req_off_valid + rows[:, None]) * BLOCK_D
+            + dims[None, :],
+            values,
+            mask=rows[:, None] < padded_rows,
+        )
+        tl.store(
+            valid_ptr + req_off_valid + rows,
+            (row_ok & (rows < seq_k)).to(tl.int32),
+            mask=rows < padded_rows,
+        )
+
+
+@triton.jit
 def _prepare_indexer_cache(
     cache_ptr, block_table_ptr, prepared_ptr, valid_ptr,
     seq_k, padded_rows, block_table_cols,
@@ -782,6 +848,8 @@ def _prepare_indexer_cache(
     SUMMARIES_PER_PAGE: tl.constexpr, PROXY_DIM: tl.constexpr,
     HAS_CACHE: tl.constexpr, BLOCK_R: tl.constexpr, BLOCK_D: tl.constexpr,
     SKIP_DEAD: tl.constexpr, TILES: tl.constexpr = 1, PROBE_MODE: tl.constexpr = 1,
+    PAGED: tl.constexpr = 0, I64: tl.constexpr = 1,
+    seq_lens_ptr=None, BOUND_SKIP: tl.constexpr = 0, PAGE_TOKENS: tl.constexpr = 0,
 ):
     """Gather logical pages and widen once, before the persistent CV kernel.
 
@@ -805,9 +873,32 @@ def _prepare_indexer_cache(
     dead 行的 ``prepared_cache`` 此时是未初始化内存，但消费端 ``_indexer_logits_kernel``
     用 ``key_ok``（= ``key_valid != 0``）在 store 时 ``tl.where`` 选 0，不参与任何
     可见输出；``topk_select_new`` 只读 ``lengths`` 之前的列。
+
+    ``BOUND_SKIP``（11-30，默认开）：上面的探测早退是 **eager** 口径（195→62us）；
+    in-graph 里每个 program 仍要把 16 个 tile 逐个探测 + 清 valid，eager
+    microbench 显示全 dead 也要 26–27us/次（16K 上下文整 kernel 52us，6 层 ×
+    4 stage ⇒ 0.96ms/步/段）。这里把 **device 侧** 的可见 region 上界
+    ``ceil(seq_len/PAGE_TOKENS)*SPP`` 读进来（每步刷新、图内回放），program 的
+    tile 循环退化成 runtime trip count：整段都在上界之外的 program 一次迭代都不
+    执行；被跳过的尾段用**一次连续向量 store** 清 ``key_valid``（与旧逐 tile 清零
+    写出的内容相同）。上界内的 tile 仍走原来的页表探测/写回，语义不变。
+    约束（host 侧保证）：``TILES*BLOCK_R`` 是 2 的幂。
     """
+    req = tl.program_id(1)
+    prog_start = tl.program_id(0) * TILES * BLOCK_R
+    if BOUND_SKIP:
+        seq_len = tl.load(seq_lens_ptr + req.to(tl.int64)).to(tl.int32)
+        bound = tl.minimum(
+            seq_k,
+            ((seq_len + PAGE_TOKENS - 1) // PAGE_TOKENS) * SUMMARIES_PER_PAGE,
+        )
+        rem = bound - prog_start
+        n_tiles = tl.minimum(
+            TILES, tl.where(rem > 0, (rem + BLOCK_R - 1) // BLOCK_R, 0)
+        )
+    else:
+        n_tiles = TILES
     if SKIP_DEAD:
-        req = tl.program_id(1)
         # ``PROBE_MODE``：dead-tile 早退的探测形态（见 kernel docstring）。
         #   1 = 每 tile 一次向量 load（默认；in-graph 实测 prep 174→130us）
         #   2 = 一个 program 的 TILES 个 tile 一次 load（4096→512 program；
@@ -828,8 +919,8 @@ def _prepare_indexer_cache(
             live_any = tl.max(
                 tl.reshape((page >= 0).to(tl.int32), (TILES, ncol)), axis=1
             )
-        for ti in tl.static_range(TILES):
-            start = (tl.program_id(0) * TILES + ti) * BLOCK_R
+        for ti in range(0, n_tiles):
+            start = prog_start + ti * BLOCK_R
             rows = start + tl.arange(0, BLOCK_R)
             col_base = start // SUMMARIES_PER_PAGE
             if PROBE_MODE == 2:
@@ -854,6 +945,52 @@ def _prepare_indexer_cache(
                     )
                     any_live = any_live | (page >= 0).to(tl.int32)
             if (any_live > 0) & (start < seq_k) & HAS_CACHE:
+                if PAGED:
+                    _prepare_indexer_cache_tile_paged(
+                        cache_ptr, block_table_ptr, prepared_ptr, valid_ptr,
+                        req, start, seq_k, padded_rows, block_table_cols,
+                        stride_page, stride_region, stride_dim, stride_table_row, stride_table_col,
+                        SUMMARIES_PER_PAGE=SUMMARIES_PER_PAGE, PROXY_DIM=PROXY_DIM,
+                        HAS_CACHE=HAS_CACHE, BLOCK_R=BLOCK_R, BLOCK_D=BLOCK_D,
+                        I64=I64,
+                    )
+                else:
+                    _prepare_indexer_cache_tile(
+                        cache_ptr, block_table_ptr, prepared_ptr, valid_ptr,
+                        req, rows, seq_k, padded_rows, block_table_cols,
+                        stride_page, stride_region, stride_dim, stride_table_row, stride_table_col,
+                        SUMMARIES_PER_PAGE=SUMMARIES_PER_PAGE, PROXY_DIM=PROXY_DIM,
+                        HAS_CACHE=HAS_CACHE, BLOCK_D=BLOCK_D,
+                    )
+            else:
+                tl.store(valid_ptr + req.to(tl.int64) * padded_rows + rows,
+                         tl.zeros((BLOCK_R,), tl.int32), mask=rows < padded_rows)
+        if BOUND_SKIP:
+            # 被 bound 跳过的尾段，一次连续向量 store 清零（等价于旧逐 tile
+            # 的 dead 分支；只覆盖本 program 的 [n_tiles*BLOCK_R, TILES*BLOCK_R)，
+            # 最后一个 program 越界部分由 mask 截掉）。
+            tail = tl.arange(0, TILES * BLOCK_R)
+            tail_rows = prog_start + n_tiles * BLOCK_R + tail
+            end = tl.minimum(padded_rows, prog_start + TILES * BLOCK_R)
+            tl.store(
+                valid_ptr + req.to(tl.int64) * padded_rows + tail_rows,
+                tl.zeros((TILES * BLOCK_R,), tl.int32),
+                mask=tail_rows < end,
+            )
+    else:
+        for ti in range(0, n_tiles):
+            start = prog_start + ti * BLOCK_R
+            rows = start + tl.arange(0, BLOCK_R)
+            if PAGED:
+                _prepare_indexer_cache_tile_paged(
+                    cache_ptr, block_table_ptr, prepared_ptr, valid_ptr,
+                    req, start, seq_k, padded_rows, block_table_cols,
+                    stride_page, stride_region, stride_dim, stride_table_row, stride_table_col,
+                    SUMMARIES_PER_PAGE=SUMMARIES_PER_PAGE, PROXY_DIM=PROXY_DIM,
+                    HAS_CACHE=HAS_CACHE, BLOCK_R=BLOCK_R, BLOCK_D=BLOCK_D,
+                    I64=I64,
+                )
+            else:
                 _prepare_indexer_cache_tile(
                     cache_ptr, block_table_ptr, prepared_ptr, valid_ptr,
                     req, rows, seq_k, padded_rows, block_table_cols,
@@ -861,20 +998,6 @@ def _prepare_indexer_cache(
                     SUMMARIES_PER_PAGE=SUMMARIES_PER_PAGE, PROXY_DIM=PROXY_DIM,
                     HAS_CACHE=HAS_CACHE, BLOCK_D=BLOCK_D,
                 )
-            else:
-                tl.store(valid_ptr + req.to(tl.int64) * padded_rows + rows,
-                         tl.zeros((BLOCK_R,), tl.int32), mask=rows < padded_rows)
-    else:
-        req = tl.program_id(1)
-        for ti in tl.static_range(TILES):
-            rows = (tl.program_id(0) * TILES + ti) * BLOCK_R + tl.arange(0, BLOCK_R)
-            _prepare_indexer_cache_tile(
-                cache_ptr, block_table_ptr, prepared_ptr, valid_ptr,
-                req, rows, seq_k, padded_rows, block_table_cols,
-                stride_page, stride_region, stride_dim, stride_table_row, stride_table_col,
-                SUMMARIES_PER_PAGE=SUMMARIES_PER_PAGE, PROXY_DIM=PROXY_DIM,
-                HAS_CACHE=HAS_CACHE, BLOCK_D=BLOCK_D,
-            )
 
 
 @triton.jit
@@ -1195,6 +1318,7 @@ def _indexer_logits_kernel(
     SEG_ALIGNED: tl.constexpr,
     SUMMARIES_PER_PAGE: tl.constexpr,
     SKIP_DEAD_K: tl.constexpr,
+    bound_lens_ptr=None, BOUND_SKIP: tl.constexpr = 0, PAGE_TOKENS: tl.constexpr = 0,
 ):
     """One Q-chunk/K-tile program traverses homogeneous request segments.
 
@@ -1232,12 +1356,25 @@ def _indexer_logits_kernel(
                 # SKIP_DEAD 同款）：一个 K tile 跨 BLOCK_K/SUMMARIES_PER_PAGE 个页，
                 # 每页只看第一行。判据必须是**标量**——`tl.sum(key_ok) > 0` 的
                 # 128 lane 归约在 910B 上同形状实测 49.1us vs 37.7us/call。
-                row0 = req.to(tl.int64) * padded_rows + tile_key_start
-                live = 0
-                for page_off in tl.static_range(BLOCK_K // SUMMARIES_PER_PAGE):
-                    live = live | (
-                        tl.load(key_valid_ptr + row0 + page_off * SUMMARIES_PER_PAGE) != 0
-                    ).to(tl.int32)
+                if BOUND_SKIP:
+                    # 11-30：与 prep 同款的 device 侧可见上界。tile 起点 >= bound
+                    # ⇒ 整 tile 的列都 >= lengths（下游 causal mask 覆盖），
+                    # 省掉 8 次 key_valid 标量探测；tile < bound 时首行必然可见，
+                    # 直接走 full body（key_ok 仍逐行生效）。
+                    seq_len = tl.load(bound_lens_ptr + req.to(tl.int64)).to(tl.int32)
+                    bound = tl.minimum(
+                        seq_k,
+                        ((seq_len + PAGE_TOKENS - 1) // PAGE_TOKENS)
+                        * SUMMARIES_PER_PAGE,
+                    )
+                    live = (tile_key_start < bound).to(tl.int32)
+                else:
+                    row0 = req.to(tl.int64) * padded_rows + tile_key_start
+                    live = 0
+                    for page_off in tl.static_range(BLOCK_K // SUMMARIES_PER_PAGE):
+                        live = live | (
+                            tl.load(key_valid_ptr + row0 + page_off * SUMMARIES_PER_PAGE) != 0
+                        ).to(tl.int32)
                 if live > 0:
                     _indexer_logits_seg_tile(
                         index_q_ptr, mean_cache_ptr, weights_ptr, out_ptr, key_valid_ptr,
@@ -1411,6 +1548,8 @@ def indexer_logits_paged(
     block_k: int = 128,
     clamp_rows: bool = False,
     seg_rows: int | None = None,
+    kv_lengths: torch.Tensor | None = None,
+    page_tokens: int = 0,
 ) -> torch.Tensor:
     """Score Q[T,G,H,D] against paged bf16 summaries, with signed weights[T,G,H].
 
@@ -1459,6 +1598,8 @@ def indexer_logits_paged(
     block_d = max(16, triton.next_power_of_2(proxy_dim))
     block_k = max(16, block_k)
     num_requests = int(block_table.shape[0])
+    # 11-30 BOUND_SKIP：每请求一个 seq_len（与 block_table 行同序）。
+    kv_lengths = None if kv_lengths is None else kv_lengths[:num_requests]
     properties = triton.runtime.driver.active.utils.get_device_properties("npu")
     compute_heads = block_h
     compute_dim = block_d
@@ -1548,9 +1689,56 @@ def indexer_logits_paged(
     # In-graph measurement (2 min decode, per-op avg): TILES=1 probe-scalar
     # 177us / TILES=4 probe-vec 130us / TILES=8 probe-batch 156us.
     _prep_tiles = max(1, int(os.environ.get("VLLM_STEP5_PREP_TILES", "4") or "1"))
+    # 11-28: decode-only prep variant.  The in-graph gain measured in the
+    # morning (189 -> 165 us/call, 6 calls/step => -0.15 ms/step/stage) needs
+    # **both** the page-major tile (PAGED) **and** TILES=16; TILES=16 alone
+    # with the legacy tile measured *worse* (217 us/call, prof1130).  Both
+    # change only the program partition / address math and stay bit-identical
+    # (val_prep_min.py).  Gate on the decode/verify small batch so prefill keeps
+    # the TILES=4 parallel grid.
+    _decode_small = total_tokens <= 32
+    # Default on since 11-30 (in-graph: prep 1.121 -> 0.962 ms/step/stage at
+    # pp2, prof1130b vs prof1128c; PAGED+TILES=16 only pays off together).
+    # Env VLLM_STEP5_PREP_TILES_DECODE=0 / ..._PAGED_DECODE=0 revert.
+    _prep_tiles_decode = os.environ.get("VLLM_STEP5_PREP_TILES_DECODE", "16")
+    if _prep_tiles_decode not in ("", "0") and _decode_small:
+        _prep_tiles = max(1, int(_prep_tiles_decode))
+    _prep_paged_decode = os.environ.get("VLLM_STEP5_PREP_PAGED_DECODE", "1") == "1"
+    # 11-30：device-side 可见 region 上界（跳过 dead tile 扫描，见 kernel
+    # docstring 的 BOUND_SKIP）。`kv_lengths` 只有 decode/verify 传；prefill 传
+    # None 保持原路径。11-30 定版默认开：in-graph prep 160.6→29.1us/次（6 次/步
+    # ⇒ -0.79ms/步/段），ITL 同机对照 68.96→65.46/66.10ms 中位；env=0 回退。
+    _prep_bound_env = os.environ.get("VLLM_STEP5_PREP_BOUND", "1") == "1"
     _lanes = _PREP_BLOCK_R // int(summaries_per_page)
     _lanes_pow2 = _lanes > 0 and (_lanes & (_lanes - 1)) == 0
     _tiles_pow2 = (_prep_tiles & (_prep_tiles - 1)) == 0
+    _bound_skip = (
+        _prep_bound_env
+        and kv_lengths is not None
+        and int(page_tokens) > 0
+        and _INDEXER_PREP_SKIP
+        and _tiles_pow2
+        and 0 < _PREP_BLOCK_R * _prep_tiles <= 4096
+    )
+    if _bound_skip and int(kv_lengths.shape[0]) < num_requests:
+        raise ValueError(
+            "VLLM_STEP5_PREP_BOUND needs one seq_len per block_table row: "
+            f"lens={tuple(kv_lengths.shape)} requests={num_requests}"
+        )
+    if os.environ.get("VLLM_STEP5_PREP_TRACE", "0") == "1":
+        _key = (
+            total_tokens, groups, _prep_tiles, int(_prep_paged_decode),
+            int(_bound_skip),
+        )
+        if _key not in _PREP_TRACE_SEEN:
+            _PREP_TRACE_SEEN.add(_key)
+            print(
+                f"[prep-trace] tokens={total_tokens} groups={groups} "
+                f"tiles={_prep_tiles} paged={int(_prep_paged_decode)} "
+                f"bound={int(_bound_skip)} seq_k={seq_k} "
+                f"reqs={num_requests} bt={tuple(block_table.shape)}",
+                flush=True,
+            )
     _mode = os.environ.get("VLLM_STEP5_PREP_PROBE", "tile")
     if _mode == "batch" and _lanes_pow2 and _tiles_pow2:
         _probe_mode = 2
@@ -1558,6 +1746,25 @@ def indexer_logits_paged(
         _probe_mode = 1
     else:
         _probe_mode = 0
+    # 11-28: page-major tile (page id only in the static loop's scalar) removes
+    # the per-lane int64 address math of the legacy tile. 见
+    # `_prepare_indexer_cache_tile_paged`. Global env default 0; the decode-only
+    # override below has been default-on since 11-30.
+    _paged = 1 if os.environ.get("VLLM_STEP5_PREP_PAGED", "0") == "1" else 0
+    if _prep_paged_decode and _decode_small:
+        # decode-only page-major tile; prefill keeps the legacy tile (the
+        # page-major variant is unmeasured there and the prefill gate is sacred)
+        _paged = 1
+    _i64_env = os.environ.get("VLLM_STEP5_PREP_I64", "")
+    if _i64_env in ("0", "1"):
+        _prep_i64 = int(_i64_env)
+    else:
+        _elem_bound = max(
+            int(mean_cache.numel()),
+            int(prepared_cache.numel()),
+            int(key_valid.numel()),
+        )
+        _prep_i64 = 0 if _elem_bound < 2**31 else 1
     _prepare_indexer_cache[
         (triton.cdiv(padded_rows, _PREP_BLOCK_R * _prep_tiles), num_requests)
     ](
@@ -1568,6 +1775,9 @@ def indexer_logits_paged(
         SUMMARIES_PER_PAGE=int(summaries_per_page), PROXY_DIM=proxy_dim,
         HAS_CACHE=mean_cache.shape[0] > 0, BLOCK_R=_PREP_BLOCK_R, BLOCK_D=block_d,
         SKIP_DEAD=_INDEXER_PREP_SKIP, TILES=_prep_tiles, PROBE_MODE=_probe_mode,
+        PAGED=_paged, I64=_prep_i64,
+        seq_lens_ptr=(kv_lengths if _bound_skip else key_valid),
+        BOUND_SKIP=int(_bound_skip), PAGE_TOKENS=int(page_tokens or 0),
         compile_mode = "simd",
     )
     # S1: prepare_cache → segments hand-off（910B2C same-stream overlap）
@@ -1627,6 +1837,34 @@ def indexer_logits_paged(
     # IDX-V2（VLLM_STEP5_IDX_V2=1，默认 0）：vectorized head reduce，见
     # _indexer_logits_kernel_v2 的 docstring。
     _idx_kernel = _indexer_logits_kernel_v2 if _IDX_V2 else _indexer_logits_kernel
+    _idx_skip_dead = bool(
+        _INDEXER_LOGITS_SKIP
+        and seg_aligned
+        and block_k >= int(summaries_per_page)
+        and block_k % int(summaries_per_page) == 0
+    )
+    # 11-30：consumer 侧的 dead K tile 也用 device 上界判定（同 prep 的 BOUND_SKIP），
+    # 省掉每个 tile 每段 8 次 key_valid 标量探测。v2 内核不接受这两个参数（默认关）。
+    # 与 prep 的上界解耦：只要求每请求 seq_len。11-30 定版默认开（in-graph
+    # logits 34.8→23.9us/次，0.209→0.143ms/步/段；ITL 中性，65.94 vs 66.14 噪声内）；
+    # env=0 回退逐 tile key_valid 探测。
+    _logits_bound_env = os.environ.get("VLLM_STEP5_LOGITS_BOUND", "1") == "1"
+    _idx_bound = bool(
+        _logits_bound_env
+        and _idx_skip_dead
+        and not _IDX_V2
+        and kv_lengths is not None
+        and int(page_tokens) > 0
+    )
+    _idx_bound_args = (
+        {}
+        if _IDX_V2
+        else {
+            "bound_lens_ptr": (kv_lengths if _idx_bound else key_valid),
+            "BOUND_SKIP": int(_idx_bound),
+            "PAGE_TOKENS": int(page_tokens or 0),
+        }
+    )
     _idx_kernel[grid](
         index_q, prepared_cache, weights, out, key_valid, token_to_req,
         segments, segment_counts, total_tokens, seq_k, padded_rows,
@@ -1638,14 +1876,10 @@ def indexer_logits_paged(
         SUMMARIES_PER_PAGE=int(summaries_per_page),
         # dead K tile 早退（11-20）：只在 SEG_ALIGNED（decode/verify 图路径）下开，
         # 且要求一个 K tile 至少整页对齐（每页探一行才有意义）。
-        SKIP_DEAD_K=bool(
-            _INDEXER_LOGITS_SKIP
-            and seg_aligned
-            and block_k >= int(summaries_per_page)
-            and block_k % int(summaries_per_page) == 0
-        ),
+        SKIP_DEAD_K=_idx_skip_dead,
         enable_auto_bind_sub_block=False,
         multibuffer=False,
+        **_idx_bound_args,
     )
     return out
 
@@ -2994,6 +3228,8 @@ DECODE_PHYS_SHIFT = tl.constexpr(32)
 # single-pass kernel is bit-identical (same ``tl.where(col < length)`` write)
 # and costs one launch over the same 1 MiB, so the gate is lowered to cover
 # decode. Set ``VLLM_STEP5_MASK_FUSE_MIN_ELEMS=1048576`` for the old behaviour.
+_PREP_TRACE_SEEN: set = set()
+
 _MASK_FUSE_MIN_ELEMS = int(
     os.environ.get("VLLM_STEP5_MASK_FUSE_MIN_ELEMS", str(1 << 16)) or (1 << 16)
 )
@@ -3154,7 +3390,7 @@ def topk_select_new(
     if _TOPK_REASCEND_MODE == "1" and rows * k * k <= _REASCEND_MAX_WORK:
         # 默认：re-ascend 走单 kernel 融合（见 `_reascend_topk_kernel`）。
         # sentinel 阈值以 python float 传入，capture 期不需要 H2D，因此下面的
-        # `_capturing` 分支只服务于 torch 链（模式 2 / prefill）。
+        # `_capturing` 分支只服务于 torch 链（模式 0 / prefill）。
         return _reascend_topk(indices, values, topk, SENTINEL_THRESHOLD)
     # 0-d tensor threshold instead of a python float: the latter hits a
     # pathological broadcast path on 910B / triton-ascend (values > -1e29

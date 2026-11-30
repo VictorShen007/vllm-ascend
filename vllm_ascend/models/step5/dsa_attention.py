@@ -1424,6 +1424,7 @@ class AscendStep5DSAImpl(AttentionImplBase[AscendStep5DSAMetadata]):
         logits_name: str,
         use_pool: bool,
         seg_rows: int | None = None,
+        kv_lengths: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Region selection via the Triton indexer (parity-pinned, 910B).
 
@@ -1477,6 +1478,10 @@ class AscendStep5DSAImpl(AttentionImplBase[AscendStep5DSAMetadata]):
             # S5-indexer：每个请求贡献的行数（MTP verify = 1+K）。kernel 用它判断
             # segment 是否 tile 对齐，从而走无 mask 的仿射 store。
             seg_rows=seg_rows,
+            # 11-30：decode/verify 传每请求 seq_len，prep 用它跳过 padded 上界
+            # 之外的 dead tile（VLLM_STEP5_PREP_BOUND=1 时生效；prefill 不传）。
+            kv_lengths=kv_lengths,
+            page_tokens=int(summary_cache.page_size),
         )
         # S1: logits producer → topk consumer must survive graph replay.
         if use_pool:
@@ -1551,6 +1556,7 @@ class AscendStep5DSAImpl(AttentionImplBase[AscendStep5DSAMetadata]):
             use_pool=True,
             # 单 token decode：每个请求 1 行（S5 无 mask store 只覆盖 verify 路径）
             seg_rows=1,
+            kv_lengths=seq_lens_i32,
         )
         # S1: region ids producer → aclnn GBSA consumer dependency edge.
         _capture_event_barrier()
@@ -1646,6 +1652,7 @@ class AscendStep5DSAImpl(AttentionImplBase[AscendStep5DSAMetadata]):
             use_pool=True,
             # MTP verify：每个请求恰好 1+K 行（S5 tile 对齐判据）
             seg_rows=query_len,
+            kv_lengths=seq_lens,
         )
         # S1: verify region ids producer → aclnn GBSA consumer dependency edge.
         _capture_event_barrier()

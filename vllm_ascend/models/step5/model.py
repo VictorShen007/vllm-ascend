@@ -112,6 +112,10 @@ from vllm_ascend.models.step5.fused_qknorm_rope import (
     fused_indexer_qkz_rw,
     fused_qknorm_rope,
 )
+from vllm_ascend.models.step5.router_kernels import (
+    router_mm_enabled,
+    step5_router_logits,
+)
 from vllm_ascend.models.step5.summary_cache import AscendStep5SparseSummaryCacheLayer
 from vllm_ascend.quantization.configs.fp8_config import AscendFp8Config, Step5Fp8BlockConfig
 
@@ -122,6 +126,12 @@ logger = init_logger(__name__)
 # norm 输出给 MoE gate，省掉 gate 内部的 bf16->fp32 Cast（每层每步一次）。
 # 默认 0 = 上游行为（gate 自己 cast）。
 _STEP5_ROUTER_FP32 = os.environ.get("VLLM_STEP5_ROUTER_FP32", "1") == "1"
+
+# 11-28：router gate 的 fp32 GEMM 改走 Triton（decode 形状 M<=32）。
+# 单算子 msprof： vendor MatMulV3 11.1us vs 本内核 7.7us，输出逐位一致
+# （/workspace/analysis_1128/bench_router.py）。env VLLM_STEP5_TRITON_ROUTER=1
+# 打开；任何不支持的形状（fp32 以外、非连续/NZ 权重、M>32）自动回退 gate。
+_STEP5_ROUTER_MM = router_mm_enabled()
 
 # S7-3（从 60ms 树移植，2026-11-19）：head-wise attention gate 融合
 # （sigmoid + broadcast mul → 1 个 Triton launch，逐位一致）。默认 0 = 上游写法。
@@ -950,9 +960,16 @@ class AscendStep5FusedMoEBlock(Step5MoE):
             )
         # S7-2：``router_fp32`` 是融合 norm 内核已经产出（且与 Cast 逐位一致）的
         # fp32 副本，gate 里的 ``.to(float32)`` 对它是 no-op；否则回退 hidden_states。
-        router_logits, _ = self.gate(
-            router_fp32 if router_fp32 is not None else hidden_states
-        )
+        router_in = router_fp32 if router_fp32 is not None else hidden_states
+        router_logits = None
+        if _STEP5_ROUTER_MM:
+            router_logits = step5_router_logits(
+                router_in if router_in.dtype == torch.float32
+                else router_in.to(torch.float32),
+                self.gate.weight,
+            )
+        if router_logits is None:
+            router_logits, _ = self.gate(router_in)
         # Single complete tensor: AscendMoERunner sums the shared expert
         # output internally and applies the required TP reductions.
         return self.experts(hidden_states=hidden_states, router_logits=router_logits)
