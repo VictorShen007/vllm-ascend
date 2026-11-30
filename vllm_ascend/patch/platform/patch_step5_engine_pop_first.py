@@ -37,7 +37,7 @@ The extra lead absorbs the pipeline jitter, so the engine stops pacing the
 pipeline and the period becomes device-bound.
 
 Activation: ``VLLM_STEP5_POP_FIRST=1`` (default 0 = upstream behaviour).
-Pair it with ``VLLM_STEP5_MAX_CONCURRENT_BATCHES=5`` and
+Pair it with the default ``VLLM_STEP5_MAX_CONCURRENT_BATCHES=6`` and
 ``VLLM_STEP5_MQ_MAX_CHUNKS=16``.
 """
 

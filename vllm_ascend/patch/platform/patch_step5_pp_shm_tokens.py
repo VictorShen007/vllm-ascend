@@ -107,7 +107,7 @@ the upstream payload path and the upstream queue depth).  The accepted-count
 correction can be disabled for A/B with ``VLLM_STEP5_PP_SHM_ACCEPT=0``.
 
 Pair it with the same scheduler/engine knobs as the device path:
-``VLLM_STEP5_MAX_CONCURRENT_BATCHES`` (default 5 when enabled; 0 = upstream) and
+``VLLM_STEP5_MAX_CONCURRENT_BATCHES`` (default 6 when enabled; 0 = upstream) and
 ``VLLM_STEP5_MQ_MAX_CHUNKS`` (default 16 when enabled; 0 = upstream 10)
 (the fixed ``current_step + pp_size`` rotation fence is installed by
 ``patch_step5_pp_dev_tokens`` which honours this flag too).

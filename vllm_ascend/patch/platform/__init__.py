@@ -59,7 +59,7 @@ import vllm_ascend.patch.platform.patch_step5_decode_cap  # noqa
 # token 从 scheduler payload 解耦到 host 共享内存环。全部默认关：
 #   VLLM_STEP5_PP_SHM=1                总开关（reader/writer/early publish 一起装）
 #   VLLM_STEP5_PP_DEV_TOKENS=1         固定 current_step+pp_size 旋转 fence（可单独开）
-#   VLLM_STEP5_MAX_CONCURRENT_BATCHES  队列深度（0=上游；出货 5）
+#   VLLM_STEP5_MAX_CONCURRENT_BATCHES  队列深度（0=上游；默认 6）
 #   VLLM_STEP5_MQ_MAX_CHUNKS           MessageQueue 槽位（0=上游 10；出货 16）
 #   VLLM_STEP5_POP_FIRST               pop-first 引擎循环（默认 0，历史负结果）
 import vllm_ascend.patch.platform.patch_step5_batch_queue  # noqa

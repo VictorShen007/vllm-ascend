@@ -20,8 +20,9 @@ Giving the queue more slack (more batches in flight) moves the pop away from
 the latency edge.  The extra in-flight batches only cost KV blocks that the
 cache already has (``max_in_flight_tokens``).
 
-Activation: ``VLLM_STEP5_MAX_CONCURRENT_BATCHES`` (default 0 = upstream
-behaviour).  Values <= 0 or unset leave vLLM's computed value untouched.
+Activation: ``VLLM_STEP5_MAX_CONCURRENT_BATCHES``.  When ``VLLM_STEP5_PP_SHM``
+is on (default on this tree) the default depth is 6 (11-30 定版；5 = 旧默认，
+0 = upstream).  Values <= 0 fall back to vLLM's computed value.
 """
 
 from __future__ import annotations
@@ -45,7 +46,9 @@ def _step5_pp_shm_on() -> bool:
 
 
 def _batches_default() -> int:
-    return 5 if _step5_pp_shm_on() else 0
+    # 11-30 用户拍板默认 6（历史 −0.7ms；KV 356,161→311,932，仍高于
+    # 16×16K 的 262k 下限）。env=0 回退上游；5 可显式回退旧默认。
+    return 6 if _step5_pp_shm_on() else 0
 
 
 def _apply() -> None:
