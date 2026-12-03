@@ -1,0 +1,76 @@
+#!/bin/bash
+# =============================================================================
+# Step5 四形态部署 profile 公共实现（被 deploy_{pp4,pp2,pp1,dp2}.sh source）
+# =============================================================================
+# 只选参数，不改代码、不复制起服逻辑：真正起服仍是 start_only.sh ->
+# serve_step5_mtp3.sh。四个 profile 固定为 2026-12-02 定版口径：
+#   PP4/PP2/PP1 = GMU 0.92、DP2 = 0.90；MAXLEN=131072、MAXSEQS=32、
+#   capture=4,8,16,32,64（图模式、MTP K=3）。
+#
+# 用法:
+#   step5_deploy_profile <pp4|pp2|pp1|dp2> [tag] [KEY=VAL ...]
+#   - tag 省略时默认与 profile 同名；
+#   - KEY=VAL 追加在 profile 参数之后，可覆盖任何默认（如 GMU=0.95）；
+#     注意导出型 env 会被 start_only 里硬编码的默认覆盖，必须放在 tag 之后。
+#
+# 起服脚本会先按进程组停掉当前服务（16 卡上一次只能跑一种形态）。
+# =============================================================================
+set -u
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+source "$HERE/../step5_env.sh"
+
+step5_deploy_profile() {
+  local profile=${1:?need profile: pp4|pp2|pp1|dp2}; shift
+  local tag=$profile
+  if [ $# -gt 0 ] && [[ $1 != *=* ]]; then tag=$1; shift; fi
+
+  local -a common=(MAXLEN=131072 MAXSEQS=32 MTP=3 STEP5_KEEP_TRITON_CACHE=1)
+  local -a args=()
+  local ref=""
+  case "$profile" in
+    pp4)
+      args=(TP=4 PP=4 STEP5_PP_PARTITION=26,24,23,19 GMU=0.92
+            STEP5_CAPTURE_SIZES=4,8,16,32,64)
+      ref="prefill 15,429 / ITL 65.9ms / TPS 908"
+      ;;
+    pp2)
+      # shm=0 是性能档（ring 关闭）；功能档可去掉 VLLM_STEP5_PP_SHM=0
+      args=(TP=8 PP=2 STEP5_PP_PARTITION=46,46 GMU=0.92 VLLM_STEP5_PP_SHM=0
+            STEP5_CAPTURE_SIZES=4,8,16,32,64)
+      ref="prefill 11,292 / ITL 58.8ms / TPS 513（cap16, shm=0）"
+      ;;
+    pp1)
+      # capture 必须含 64（MTP K=3 下 bs16 解码需要 64-token 图）
+      args=(TP=16 PP=1 STEP5_PP_PARTITION=92 GMU=0.92
+            STEP5_CAPTURE_SIZES=4,8,16,32,64)
+      ref="prefill 6,571 / ITL 57.5ms / TPS 261（bs16, guard=1.0）"
+      ;;
+    dp2)
+      # 拓扑重排：同一 PP stage 的两份 DP 副本放进同一个 8 卡 HCCS 岛
+      args=(DP=2 TP=4 PP=2 STEP5_EP=1 STEP5_PP_PARTITION=46,46 GMU=0.90
+            STEP5_CAPTURE_SIZES=4,8,16,32,64
+            STEP5_DEVICE_IDS=0,1,2,3,8,9,10,11,4,5,6,7,12,13,14,15)
+      ref="prefill ~10,700 / ITL 69.5-70.1ms / TPS 849-881（拓扑重排）"
+      ;;
+    *)
+      echo "[deploy] unknown profile=$profile (use pp4|pp2|pp1|dp2)" >&2
+      return 2
+      ;;
+  esac
+
+  echo "[deploy:$tag] profile=$profile"
+  echo "[deploy:$tag] args: ${common[*]} ${args[*]} ${*:-<no override>}"
+  if [ "${DRY_RUN:-0}" = "1" ]; then
+    echo "[deploy:$tag] DRY_RUN=1，不启停服务。等价命令:"
+    echo "  bash $HERE/start_only.sh $tag ${common[*]} ${args[*]} $*"
+    echo "[deploy:$tag] 参考值: $ref"
+    return 0
+  fi
+  bash "$HERE/start_only.sh" "$tag" "${common[@]}" "${args[@]}" "$@"
+  local rc=$?
+  if [ "$rc" = 0 ]; then
+    echo "[deploy:$tag] 参考值: $ref"
+    echo "[deploy:$tag] 下一步: bash scripts/verify/verify_${profile}.sh ${tag}"
+  fi
+  return "$rc"
+}
