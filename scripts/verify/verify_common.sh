@@ -20,13 +20,13 @@ step5_verify_profile() {
   local tag=$profile
   if [ $# -gt 0 ] && [[ $1 != *=* ]]; then tag=$1; shift; fi
 
-  # ---- profile 参考值（2026-12-02 定版四形态实测） -------------------------
+  # ---- profile 参考值（2026-12-03：PP2 桶 32 修复后六档实测） -------------
   local TP PP DP B EXPECT_KV PREFILL_GATE EXP_ITL EXP_TPS
   case "$profile" in
     pp4) TP=4;  PP=4; DP=1; B=16; EXPECT_KV=380808; PREFILL_GATE=15078
          EXP_ITL=65.9; EXP_TPS=908 ;;
     pp2) TP=8;  PP=2; DP=1; B=16; EXPECT_KV=507271; PREFILL_GATE=10500
-         EXP_ITL=82.7; EXP_TPS=736 ;;
+         EXP_ITL=74.9; EXP_TPS=807 ;;
     pp2_lat) TP=8; PP=2; DP=1; B=16; EXPECT_KV=507271; PREFILL_GATE=10500
          EXP_ITL=58.8; EXP_TPS=513 ;;
     pp1) TP=16; PP=1; DP=1; B=16; EXPECT_KV=296683; PREFILL_GATE=6370

@@ -46,7 +46,7 @@ DRY_RUN=1 bash scripts/start/deploy_dp2.sh
 验收产物在 `benchmark_result_pd/verify_<profile>_<tag>_<时间>/`，汇总在 `report.txt`。
 每个形态约 4–6 分钟（PP1/DP2 慢一些）。
 
-## 四形态定版配置与参考值（2026-12-02）
+## 四形态定版配置与参考值（2026-12-03，PP2 TPS 档桶 32 修复后更新）
 
 统一口径：MAXLEN=131072、MAXSEQS=32、capture=4,8,16,32,64、MTP K=3、图模式；
 decode = bs16 / in 16K / out 1K × 3 轮；prefill = bs16 / 16K / out 1 token。
@@ -54,7 +54,7 @@ decode = bs16 / in 16K / out 1K × 3 轮；prefill = bs16 / 16K / out 1 token。
 | profile | 拓扑 / decode cap | GMU | KV（tokens） | prefill | decode ITL p50 | decode TPS | coverage | accept mean_len |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
 | `pp4` | TP=4 PP=4， partition 26,24,23,19，MCB=6，cap16 | 0.92 | 380,808 | 15,427 | 64.88ms | 942.9 | 0.962 | 2.82 |
-| `pp2` | TP=8 PP=2，shm=0，**cap32**，capture 4,8,16,40,64 | 0.92 | 507,271 | 11,279 | **82.75ms** | **739.5** | **0.936** | 2.76 |
+| `pp2` | TP=8 PP=2，shm=0，**cap32**，capture 4,8,16,32,64 | 0.92 | 507,271 | 11,231 | **74.94ms** | **806.7** | **0.930** | 2.68 |
 | `pp2_lat` | 同上，cap16，capture 4,8,16,32,64 | 0.92 | 507,271 | 11,024 | 59.51ms | 495.5 | 0.466 | 2.68 |
 | `pp1` | TP=16 PP=1，partition 92，**cap64**，capture 含 64 | 0.92 | 296,683 | 6,565 | **78.78ms** | **792.2** | **0.930** | 2.84 |
 | `pp1_lat` | 同上，cap16 | 0.92 | 296,746 | 6,572 | 56.88ms | 253.1 | 0.214 | 2.82 |
@@ -71,9 +71,11 @@ prefill 门禁：PP4=15,078（标准），PP2=10,500，PP1=6,370，DP2=9,000（D
 - 每 step 请求数 ≈ cap/4（MTP K=3 时每请求 ~4 token），在飞解码请求 ≈ (cap/4) × pp；
 - cap 提高 → 并发提高 → TPS 升、ITL 升；16 并发下 PP2 的最优是 **cap32**（cap64 预测
   128ms/464 TPS，反而更差）；PP1 的最优是 **cap64**（16 请求全在飞）。
-- **cap32 的 32-token 稳态图有数值退化**（long_smoke 循环），PP2 必须把 capture 里的
-  32 换成 40（`4,8,16,40,64`，32 token pad 到 40 桶）；PP1 cap32 同样坏（8/16 bad=2），
-  因此 PP1 提 TPS 用 **cap64**。
+- **桶 32 图曾数值退化（12-03 已修）**：router gate 的 Triton kernel 允许 m≤32 但
+  `BLOCK_M` 固定 16 且无 M 循环，m=32 时后 16 行不写 → 长生成循环；16/40/64 桶不受
+  影响（40/64 走 vendor fallback）。修复后 capture 统一回标准档 `4,8,16,32,64`，
+  PP2 cap32 质量过（long_smoke 12/16 bad=0）且 TPS 806.7/ITL 74.9ms。PP1 提 TPS 仍用
+  **cap64**（cap32 只有 ~440 TPS，8 请求在飞）。
 - 默认 `deploy_pp2.sh`/`deploy_pp1.sh` 已切到 TPS 优先档；要最低 ITL 用 `*_lat`。
 
 ### 指标说明
@@ -101,8 +103,8 @@ prefill 门禁：PP4=15,078（标准），PP2=10,500，PP1=6,370，DP2=9,000（D
 - **DP2**：`--device-ids 0,1,2,3,8,9,10,11,4,5,6,7,12,13,14,15` 不能省（否则 EP/DP 跨两个
   8 卡 HCCS 岛，ITL +14ms）。`--data-parallel-size` 依赖工作区未提交的 serve 脚本改动。
   验收时 KV 守卫用聚合值（`verify_common.sh` 已按日志多行求和）。
-- **PP2 cap32 实验**：TPS 可到 ~736，但 capture 里的 **32 桶本身有数值退化**，必须换成
-  `4,8,16,40,64`（12-02 §12）。默认验收是 cap16 基线，不动这个。
+- **PP2 cap32**：桶 32 图 12-03 已修复（router gate BLOCK_M 行覆盖），capture 用标准档
+  `4,8,16,32,64` 即可；TPS ~807 / ITL ~74.9ms / coverage 0.930。低时延仍用 `pp2_lat`。
 - **冷 cache**：不设 `STEP5_KEEP_TRITON_CACHE=1` 时首个 16K prefill 只有 ~10k TPS，
   是冷态不是回归；deploy 脚本默认已设。
 - **换形态间隔**：连续 kill/起服后服务可能数分钟后 AICPU 崩（`stream is invalid` 族）；

@@ -35,25 +35,26 @@ step5_deploy_profile() {
       ref="prefill 15,429 / ITL 65.9ms / TPS 908"
       ;;
     pp2|pp2_lat)
-      # TPS 优先档 = decode cap32：每 step 8 个请求在飞，TPS 513→736；
-      # 代价 ITL 58.8→82.7ms。cap32 的 32-token 稳态图有数值退化，必须把
-      # capture 桶 32 换成 40（12-02 §13.5 决定性 A/B）；_lat = cap16 低时延档。
-      local cap=32 capsize=4,8,16,40,64
-      if [ "$profile" = "pp2_lat" ]; then cap=16; capsize=4,8,16,32,64; fi
+      # TPS 优先档 = decode cap32：每 step 8 个请求在飞，TPS 513→~807；
+      # 代价 ITL 58.8→74.9ms。12-03 修复 router gate 的 BLOCK_M 行覆盖后，
+      # capture 恢复标准档 4,8,16,32,64（此前桶 32 图 m=32 只算前 16 行导致
+      # 长生成退化，靠 32→40 桶 pad 绕过）；_lat = cap16 低时延档。
+      local cap=32 capsize=4,8,16,32,64
+      if [ "$profile" = "pp2_lat" ]; then cap=16; fi
       # shm=0：关闭 PP token ring（PP2 功能档可去掉该 env）
       args=(TP=8 PP=2 STEP5_PP_PARTITION=46,46 GMU=0.92 VLLM_STEP5_PP_SHM=0
             VLLM_STEP5_DECODE_TOKEN_CAP=$cap STEP5_CAPTURE_SIZES=$capsize)
       if [ "$profile" = "pp2_lat" ]; then
         ref="prefill 11,292 / ITL 58.8ms / TPS 513（cap16, shm=0）"
       else
-        ref="prefill 11,3xx / ITL 82.7ms / TPS 736（cap32, capture 4,8,16,40,64）"
+        ref="prefill 11,231 / ITL 74.9ms / TPS ~807（cap32, capture 4,8,16,32,64）"
       fi
       ;;
     pp1|pp1_lat)
       # capture 必须含 64（MTP K=3 下 bs16 解码需要 64-token 图）。
       # TPS 优先档 = decode cap64：16 个请求全在飞，TPS 261→~750；
-      # 代价 ITL 57.5→79.5ms。cap32 的 32-token 图会退化（long_smoke 8/16 bad=2），
-      # 因此 PP1 提 TPS 要用 cap64 而不是 cap32。
+      # 代价 ITL 57.5→79.5ms。cap32 的 32-token 图已随 12-03 router gate
+      # 修复（BLOCK_M 行覆盖），但 8 请求在飞只有 ~440 TPS，PP1 提 TPS 仍用 cap64。
       local cap=64
       if [ "$profile" = "pp1_lat" ]; then cap=16; fi
       args=(TP=16 PP=1 STEP5_PP_PARTITION=92 GMU=0.92
