@@ -45,12 +45,25 @@ DRY_RUN=1 bash scripts/start/deploy_dp2.sh
 统一口径：MAXLEN=131072、MAXSEQS=32、capture=4,8,16,32,64、MTP K=3、图模式；
 decode = bs16 / in 16K / out 1K × 3 轮；prefill = bs16 / 16K / out 1 token。
 
-| profile | 拓扑 / 关键参数 | GMU | KV（tokens） | prefill | decode ITL p50 | decode TPS |
-|---|---|---:|---:|---:|---:|---:|
-| `pp4` | TP=4 PP=4，partition 26,24,23,19，MCB=6 | 0.92 | 380,808 | 15,429 | 65.9ms | 908 |
-| `pp2` | TP=8 PP=2，partition 46,46，**shm=0** | 0.92 | 507,271 | 11,292 | 58.8ms | 513（cap16） |
-| `pp1` | TP=16 PP=1，partition 92，capture 必含 64 | 0.92 | 296,683 | 6,571 | 57.5ms | 261（bs16） |
-| `dp2` | DP=2 PP=2 TP=4，EP=1，`--device-ids` 重排 | 0.90 | 481,144（聚合） | ~10,700 | 69.5–70.1ms | 849–881 |
+| profile | 拓扑 / 关键参数 | GMU | KV（tokens） | prefill | decode ITL p50 | decode TPS | accept mean_len |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `pp4` | TP=4 PP=4，partition 26,24,23,19，MCB=6 | 0.92 | 380,808 | 15,429 | 65.9ms | 908 | 2.82 |
+| `pp2` | TP=8 PP=2，partition 46,46，**shm=0** | 0.92 | 507,271 | 11,292 | 58.8ms | 513（cap16） | 2.71 |
+| `pp1` | TP=16 PP=1，partition 92，capture 必含 64 | 0.92 | 296,683 | 6,571 | 57.5ms | 261（bs16） | 2.82 |
+| `dp2` | DP=2 PP=2 TP=4，EP=1，`--device-ids` 重排 | 0.90 | 481,144（聚合） | ~10,700（方差 8.4–10.9k） | 69.5–70.1ms | 849–881 | 2.60 |
+
+prefill 门禁：PP4=15,078（标准），PP2=10,500，PP1=6,370，DP2=9,000（DP2 低轮
+8.4k 是已知方差，门禁按低包络取）。
+
+### 指标说明
+
+- **`cap_check`（首都问答短答）** = `scripts/accuracy/cap_check.py`：16 并发
+  "The capital of X is"、32 tokens，答案包含首都即通过；基线 15–16/16。它是图模式
+  短答正确性门禁，**不是** decode admission cap=16 那个 cap。
+- **`accept`（采信率）** = MTP 投机解码接受情况，取自 `/metrics` 的
+  `vllm:spec_decode_num_drafts_total` 与 `vllm:spec_decode_num_accepted_tokens_total`
+  在 decode 3 轮前后的差值：`mean_len` = 每个 draft step 平均接受的 token 数（K=3），
+  括号内 `pos0/pos1/pos2` = 逐位置接受率；`mean_len/K` = 整体采信率。
 
 ### 各形态的坑（脚本已处理，手工改参数时注意）
 
@@ -59,6 +72,8 @@ decode = bs16 / in 16K / out 1K × 3 轮；prefill = bs16 / 16K / out 1 token。
 - **PP1**：`capture` 必须含 64，否则 AICPU 崩。GMU 必须 ≥0.92 才能过 16×16K 的物理容量；
   stock harness 的 `0.9×KV` 保守 guard 会误判 skip，所以 `verify_pp1.sh` 用 guard=1.0 的
   harness 副本（`/tmp` 外的只读副本，落在验收 outdir 里）。PP1 的 decode 容量本身是过线的。
+  另外 PP1 服务运行 ~7 分钟后可能 AICPU 崩（12-01 §11.5 的已知不稳定），长测/正确性尽量
+  放在刚起服的实例上；必要时先跑 `cap_check`/`long_smoke` 再跑 decode。
 - **DP2**：`--device-ids 0,1,2,3,8,9,10,11,4,5,6,7,12,13,14,15` 不能省（否则 EP/DP 跨两个
   8 卡 HCCS 岛，ITL +14ms）。`--data-parallel-size` 依赖工作区未提交的 serve 脚本改动。
   验收时 KV 守卫用聚合值（`verify_common.sh` 已按日志多行求和）。

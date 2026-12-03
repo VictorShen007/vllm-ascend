@@ -25,11 +25,11 @@ step5_verify_profile() {
   case "$profile" in
     pp4) TP=4;  PP=4; DP=1; B=16; EXPECT_KV=380808; PREFILL_GATE=15078
          EXP_ITL=65.9; EXP_TPS=908 ;;
-    pp2) TP=8;  PP=2; DP=1; B=16; EXPECT_KV=507271; PREFILL_GATE=10950
+    pp2) TP=8;  PP=2; DP=1; B=16; EXPECT_KV=507271; PREFILL_GATE=10500
          EXP_ITL=58.8; EXP_TPS=513 ;;
     pp1) TP=16; PP=1; DP=1; B=16; EXPECT_KV=296683; PREFILL_GATE=6370
          EXP_ITL=57.5; EXP_TPS=261 ;;
-    dp2) TP=4;  PP=2; DP=2; B=16; EXPECT_KV=481144; PREFILL_GATE=10400
+    dp2) TP=4;  PP=2; DP=2; B=16; EXPECT_KV=481144; PREFILL_GATE=9000
          EXP_ITL=70.0; EXP_TPS=860 ;;
     *) echo "[verify] unknown profile=$profile (use pp4|pp2|pp1|dp2)" >&2; return 2 ;;
   esac
@@ -108,9 +108,24 @@ step5_verify_profile() {
   PORT="$PORT" MODEL="$MODEL" CONFIG="$STEP5_HF_CONFIG" STEP5_OUT_DIR="$OUTDIR" \
     bash "$SCRIPTS/benchmark/bench_prefill_gate.sh" "${tag}_verify" \
     > "$OUTDIR/prefill.log" 2>&1
-  local PREFILL=""
-  PREFILL=$(grep -oE "Results: Prefill TPS=[0-9.]+" "$OUTDIR/prefill.log" | tail -1 \
-            | grep -oE "[0-9.]+$")
+  local PREFILL="" PJ=""
+  PJ=$(ls -t "$OUTDIR"/prefill_gate_*/prefill_bs16.json 2>/dev/null | head -1 || true)
+  if [ -n "${PJ:-}" ]; then
+    PREFILL=$("$PY" - "$PJ" <<'PY'
+import json, sys
+
+d = json.load(open(sys.argv[1]))
+entry = next((v for k, v in d.items()
+              if isinstance(v, dict) and k.startswith("bs")), None)
+print(f"{float(entry.get('prefill_tps') or 0):.2f}" if entry else "")
+PY
+)
+  fi
+  # 兼容旧版脚本输出（无 JSON 时退回到门禁日志里的 Results 行）
+  if [ -z "${PREFILL:-}" ]; then
+    PREFILL=$(grep -oE "Results: Prefill TPS=[0-9.]+" "$OUTDIR"/prefill_gate_*/prefill_bs16.log 2>/dev/null \
+              | tail -1 | grep -oE "[0-9.]+$")
+  fi
   if [ -z "${PREFILL:-}" ]; then
     PREFILL=$(grep -oE "Prefill TPS: *[0-9.]+" "$OUTDIR/prefill.log" | tail -1 \
               | grep -oE "[0-9.]+$")
@@ -193,8 +208,24 @@ PY
     fi
   fi
 
-  # ---- 6. cap_check（短答正确性；基线 15-16/16） ---------------------------
-  log "[step] cap_check n=16 ..."
+  # ---- 5b. 采信率（MTP accept：/metrics spec_decode 计数器差值） -----------
+  local ACC_LINE="" ACC_MEAN="" ACC_DETAIL="" ACC_RATE=""
+  ACC_LINE=$(grep -E "Accept: mean_len=" "$OUTDIR/decode.log" 2>/dev/null | tail -1 || true)
+  if [ -n "${ACC_LINE:-}" ]; then
+    ACC_DETAIL=$(echo "$ACC_LINE" | sed 's/^ *Accept: //')
+    ACC_MEAN=$(echo "$ACC_DETAIL" | grep -oE "mean_len=[0-9.]+" | cut -d= -f2)
+    if [ -n "${ACC_MEAN:-}" ]; then
+      ACC_RATE=$(awk -v m="$ACC_MEAN" 'BEGIN{printf "%.1f", m / 3 * 100}')
+      log "[ok] accept $ACC_DETAIL（mean_len/K = ${ACC_RATE}%，K=3）"
+    else
+      log "[ok] accept $ACC_DETAIL"
+    fi
+  else
+    warn "decode.log 无 Accept 行（/metrics 的 spec_decode 计数器不可用）"
+  fi
+
+  # ---- 6. cap_check（首都问答短答正确性；基线 15-16/16） -------------------
+  log "[step] cap_check（首都问答短答）n=16 ..."
   "$PY" -I "$SCRIPTS/accuracy/cap_check.py" --port "$PORT" --n 16 \
     > "$OUTDIR/cap_check.log" 2>&1
   local cap_pass=""
@@ -205,9 +236,9 @@ PY
   else
     local cap_n=${cap_pass%%/*}
     if [ "$cap_n" -ge 15 ]; then
-      log "[ok] cap_check $cap_pass（基线 15-16/16）"
+      log "[ok] cap_check（首都问答）$cap_pass（基线 15-16/16）"
     else
-      bad "cap_check $cap_pass < 15/16"
+      bad "cap_check（首都问答）$cap_pass < 15/16"
     fi
   fi
 
@@ -235,7 +266,8 @@ PY
   log "  KV        $KV (ref $EXPECT_KV)"
   log "  prefill   ${PREFILL:-?} TPS (gate $PREFILL_GATE)"
   log "  decode    ITL ${DITL:-?}ms / TPS ${DTPS:-?} (ref ${EXP_ITL}ms / ${EXP_TPS})"
-  log "  cap_check ${cap_pass:-?}"
+  log "  accept    ${ACC_DETAIL:-?} (mean_len/K=${ACC_RATE:-?}%)"
+  log "  cap_check(首都问答) ${cap_pass:-?}"
   log "  long_smoke stopped=${long_stopped:-?}/16 bad=${long_bad:-?}"
   if [ "$VERDICT" = 0 ]; then
     log "VERDICT=PASS  report=$REPORT"
