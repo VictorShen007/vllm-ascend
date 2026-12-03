@@ -155,6 +155,14 @@ _TRACE_IDS = os.environ.get("VLLM_STEP5_PP_SHM_TRACE_IDS", "0") == "1"
 _APPLIED = False
 
 _SHM_NAME = "step5_pp_tok_v1"
+# Each DP replica has its own PP token stream; sharing one segment would
+# interleave two independent request streams.  The rank is set from the
+# parallel config on the first plan step (before any attach).
+_DP_RANK = 0
+
+
+def _shm_name() -> str:
+    return f"{_SHM_NAME}_dp{_DP_RANK}"
 _ROWS = 32  # >= max_num_seqs
 _RING = 8  # slots of history for the reader's scan-back
 _HDR = 32
@@ -244,15 +252,16 @@ def _trace(tag: str, msg: str) -> None:
 def _attach():
     from multiprocessing import shared_memory
 
+    name = _shm_name()
     try:
-        return shared_memory.SharedMemory(name=_SHM_NAME, create=False)
+        return shared_memory.SharedMemory(name=name, create=False)
     except FileNotFoundError:
         try:
             shm = shared_memory.SharedMemory(
-                name=_SHM_NAME, create=True, size=_SHM_SIZE
+                name=name, create=True, size=_SHM_SIZE
             )
         except FileExistsError:
-            return shared_memory.SharedMemory(name=_SHM_NAME, create=False)
+            return shared_memory.SharedMemory(name=name, create=False)
         shm.buf[:] = bytes(_SHM_SIZE)
         return shm
 
@@ -283,7 +292,7 @@ def _publish(shm, seq: int, step: int, entries) -> None:
         d = entries[j][2] or ()
         k = max(k, min(len(d), _MAX_DRAFTS))
     for j in range(n):
-        h, s, d, cidx, nacc = entries[j]
+        h, s, d, cidx, nacc = entries[j][:5]
         vals = [int(x) for x in (d or ())][:_MAX_DRAFTS]
         vals.extend([-1] * (_MAX_DRAFTS - len(vals)))
         off = base + _HDR + j * _ENTRY
@@ -354,14 +363,24 @@ def _pub_loop() -> None:
         item = _PUB["q"].get()
         if item is None:
             return
-        ev, buf, req_ids, invalid, seq, step, n, w, rec, cidxs = item
+        ev, buf, req_ids, invalid, seq, step, n, w, rec, cidxs, vis = item
         try:
             ev.synchronize()
             arr = np.asarray(buf.numpy())
             inv = set(int(i) for i in (invalid or ()))
             entries = []
             for i, rid in enumerate(req_ids):
-                if i in inv or i >= n:
+                if i >= n:
+                    continue
+                if i in inv or (vis[i] and cidxs[i] is not None and
+                                int(arr[i, :w].max()) < 0):
+                    # Discarded/unusable sample on a chunk the reader counts:
+                    # advance both sides with a tombstone (reader keeps the
+                    # scheduler payload for this chunk).
+                    if vis[i] and cidxs[i] is not None:
+                        entries.append(
+                            (_rid_hash(rid), -1, (), int(cidxs[i]), 0, rid[-6:])
+                        )
                     continue
                 row = [int(v) for v in arr[i, :w].tolist()]
                 sample = -1
@@ -376,7 +395,7 @@ def _pub_loop() -> None:
                     # ``valid_sampled_tokens_count`` counts on pp3.
                     nacc = sum(1 for v in row if v >= 0)
                     entries.append(
-                        (_rid_hash(rid), sample, (), int(cidxs[i]), nacc)
+                        (_rid_hash(rid), sample, (), int(cidxs[i]), nacc, rid[-6:])
                     )
             shm = _PUB["shm"]
             if entries and shm is not None:
@@ -384,7 +403,8 @@ def _pub_loop() -> None:
                 rec[4] = True
                 if _TRACE:
                     msg = " ".join(
-                        f"{e[0] & 0xFFFF}:{e[1]}@{e[3]}" for e in entries[:6]
+                        f"{e[5] if len(e) > 5 else e[0] & 0xFFFF}:{e[1]}@{e[3]}"
+                        for e in entries[:6]
                     )
                     _trace("W1", f"step={step} seq={seq} n={len(entries)} {msg}")
         except Exception:
@@ -519,6 +539,16 @@ def _match_chunk(recs, need: int):
     return None
 
 
+def _pp_active() -> bool:
+    """The token ring only exists between PP stages; PP=1 must stay upstream."""
+    try:
+        from vllm.distributed.parallel_state import get_pp_group
+
+        return get_pp_group().world_size > 1
+    except Exception:
+        return True
+
+
 def _is_writer_rank() -> bool:
     """Exactly one rank per tensor-parallel group owns the ring.
 
@@ -530,7 +560,11 @@ def _is_writer_rank() -> bool:
     try:
         from vllm.distributed.parallel_state import get_pp_group, get_tp_group
 
-        return get_pp_group().is_last_rank and get_tp_group().rank_in_group == 0
+        return (
+            _pp_active()
+            and get_pp_group().is_last_rank
+            and get_tp_group().rank_in_group == 0
+        )
     except Exception:
         return False
 
@@ -666,7 +700,7 @@ def _install_early_publish() -> None:
         try:
             from vllm.distributed.parallel_state import get_pp_group
 
-            if not get_pp_group().is_last_rank or not _is_writer_rank():
+            if not _is_writer_rank():
                 return result
             req_ids = list(result[3])
             if not req_ids:
@@ -689,11 +723,37 @@ def _install_early_publish() -> None:
                     chunks.pop(_rid_hash(rid), None)
             except Exception:
                 pass
+            # A row's chunk counter must advance exactly when the reader counts
+            # a decode chunk for it (same predicate as ``_decode_rows``).  A
+            # discarded sample on such a row still occupies a reader chunk, so
+            # publish a tombstone for it instead of staying silent; otherwise
+            # the reader asks for an entry the writer only produces on the next
+            # step -- at pp=2 that is the same engine step and deadlocks (1 s
+            # timeout, payload fallback, permanent one-chunk misalignment).
+            req_data = scheduler_output.scheduled_cached_reqs
+            cached_idx = {rid2: j for j, rid2 in enumerate(req_data.req_ids)}
+            resumed = set(req_data.resumed_req_ids or ())
+
+            def _reader_visible(rid) -> bool:
+                ci = cached_idx.get(rid)
+                if ci is None or rid in resumed:
+                    return False
+                if int(req_data.num_output_tokens[ci]) <= 0:
+                    return False
+                st = self.requests.get(rid)
+                if st is None:
+                    return False
+                return int(req_data.num_computed_tokens[ci]) >= len(
+                    st.prompt_token_ids
+                )
+
             cidxs = [None] * n
+            vis = [False] * n
             for i, rid in enumerate(req_ids):
-                if i in inv:
-                    continue
                 h = _rid_hash(rid)
+                vis[i] = _reader_visible(rid)
+                if i in inv and not vis[i]:
+                    continue
                 cidxs[i] = chunks.get(h, -1) + 1
                 chunks[h] = cidxs[i]
             sampled = getattr(sampler_output, "sampled_token_ids", None)
@@ -723,7 +783,9 @@ def _install_early_publish() -> None:
                 pending.append(rec)
                 while len(pending) > 16:
                     pending.popleft()
-            _PUB["q"].put((ev, buf, req_ids, result[5], seq, step, n, w, rec, cidxs))
+            _PUB["q"].put(
+                (ev, buf, req_ids, result[5], seq, step, n, w, rec, cidxs, vis)
+            )
         except Exception:
             logger.exception("STEP5 shm early publish hook failed")
         return result
@@ -806,6 +868,13 @@ def _install_reader() -> None:
         return rows, cached_idx
 
     def _plan_step(self, scheduler_output):
+        global _DP_RANK
+        try:
+            _DP_RANK = int(
+                self.vllm_config.parallel_config.data_parallel_rank or 0
+            )
+        except Exception:
+            _DP_RANK = 0
         from vllm.distributed.parallel_state import get_pp_group
 
         pp = get_pp_group()
@@ -843,6 +912,7 @@ def _install_reader() -> None:
             return
         vals: dict[str, tuple] = {}
         pending: dict[str, int] = {}
+        asks: dict[str, int] = {}
         chunks = state["chunk"]
         for rid, row_i in rows.items():
             h = _rid_hash(rid)
@@ -850,6 +920,7 @@ def _install_reader() -> None:
             # chunk 0, so the first decode chunk also asks for 0.
             cidx = chunks.get(h, -1) + 1
             chunks[h] = cidx
+            asks[rid] = cidx
             rec = _match_chunk(data.get(h), cidx)
             if rec is not None:
                 state["seen"].add(h)
@@ -882,6 +953,7 @@ def _install_reader() -> None:
             "rows": rows,
             "vals": vals,
             "pending": pending,
+            "ask": asks,
         }
 
     @wraps(orig_update)
@@ -980,6 +1052,12 @@ def _install_reader() -> None:
                 # real token; logged below).
                 sources[rid] = "payload"
                 continue
+            if int(rec[2]) < 0:
+                # Tombstone: the writer discarded this chunk's sample (optimistic
+                # position mismatch). The chunk counter advanced on both sides;
+                # keep the scheduler payload input for this row.
+                sources[rid] = "tomb"
+                continue
             fi = int(cu_num_tokens[row_i]) - 1
             dl = len(spec_tokens.get(rid) or ())
             drafts = rec[3] or ()
@@ -1051,9 +1129,12 @@ def _install_reader() -> None:
             except Exception:
                 pass
         if _TRACE:
+            ask = plan.get("ask", {})
             msg = " ".join(
-                f"{rid[-6:]}:{sources.get(rid, '?')}:{(rec[2] if (rec := vals.get(rid)) else -1)}"
-                f":seq{(rec[0] if rec else -1)}:dr{len(rec[3]) if rec else 0}"
+                f"{rid[-6:]}:{sources.get(rid, '?')}:a{ask.get(rid, -1)}"
+                f":r{(rec[4] if (rec := vals.get(rid)) else -1)}"
+                f":{(rec[2] if rec else -1)}:seq{(rec[0] if rec else -1)}"
+                f":dr{len(rec[3]) if rec else 0}"
                 for rid in list(rows)[:6]
             )
             _trace(
@@ -1204,10 +1285,13 @@ def _install_reader() -> None:
             # same pipeline dependency, just earlier, so the critical path is
             # unchanged.  ``_apply_tokens`` then finds nothing pending.
             plan = state.get("step")
-            if _ACCEPT and self.use_async_spec_decode:
+            if _ACCEPT and _pp_active() and self.use_async_spec_decode:
                 # Our rebuilt counters are final for every row; keep the
                 # upstream kernel (whose prev-row mapping misses requests that
                 # skipped the previous batch) out of the way on every rank.
+                # PP=1 must keep the upstream correction: there is no ring to
+                # rebuild the counters, and clearing the GPU counts here was
+                # measured to degenerate long generations (4/16 loops).
                 self.valid_sampled_token_count_gpu = None
                 if plan is not None:
                     try:
@@ -1276,7 +1360,7 @@ def _apply() -> None:
         pass
     logger.info(
         "STEP5 PP shm token delivery enabled (%s, wait<=%.1fms)",
-        _SHM_NAME,
+        _shm_name(),
         _WAIT_S * 1e3,
     )
 

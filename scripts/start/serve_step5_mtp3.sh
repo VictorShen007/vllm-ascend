@@ -12,9 +12,10 @@
 #   MTP=0 bash serve_step5_mtp3.sh           # 关 MTP（诊断）
 #   STEP5_PP_PARTITION= bash serve_step5_mtp3.sh   # 回退上游均分
 #
-# 常用覆盖（环境变量）: MODE, MTP, TP, PP, STEP5_EP, PORT, CAPTURE, ASYNC,
-#   MAXLEN, MAXSEQS, GMU, MBT, STEP5_PP_PARTITION, STEP5_PP_PARTITION_FILE,
-#   STEP5_MODEL, STEP5_HF_CONFIG, STEP5_VENV, STEP5_VENDOR, STEP5_KEEP_TRITON_CACHE
+# 常用覆盖（环境变量）: MODE, MTP, TP, PP, DP, STEP5_EP, STEP5_DEVICE_IDS,
+#   PORT, CAPTURE, ASYNC, MAXLEN, MAXSEQS, GMU, MBT, STEP5_PP_PARTITION,
+#   STEP5_PP_PARTITION_FILE, STEP5_MODEL, STEP5_HF_CONFIG, STEP5_VENV,
+#   STEP5_VENDOR, STEP5_KEEP_TRITON_CACHE
 # =============================================================================
 set -u
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -35,6 +36,7 @@ MBT=${MBT:-16384}
 GMU=${GMU:-0.9}
 TP=${TP:-4}
 PP=${PP:-4}
+DP=${DP:-1}                # DP=2 需配合 MTP=3 / STEP5_EP=1 / PP=2；见 20261201 §10.2
 # S7-1 TP-MoE：STEP5_EP=0 = 不传 --enable-expert-parallel，路由专家按 TP 切分。
 EP=${STEP5_EP:-0}
 # 11-26 默认开：shared expert 走独立 stream，与 routed experts 重叠
@@ -45,10 +47,19 @@ ADDCFG_ARG=()
 [ -n "$ADDCFG" ] && ADDCFG_ARG=(--additional-config "$ADDCFG")
 ASYNC_ARG=()
 [ "$ASYNC" = "1" ] && ASYNC_ARG=(--async-scheduling)
+DP_ARG=()
+[ "$DP" -gt 1 ] && DP_ARG=(--data-parallel-size "$DP")
 SPEC_ARG=()
 [ "$MTP" != "0" ] && SPEC_ARG=(--spec-method step5_mtp --spec-tokens "$MTP")
 EP_ARG=()
 [ "$EP" = "1" ] && EP_ARG=(--enable-expert-parallel)
+# 2026-12-02 DP2 拓扑重排：按 DP rank 切片物理卡列表，让同一 PP stage 的两份
+# DP 副本落在同一个 8 卡 HCCS 岛内（DP all-gather/reduce-scatter 从 PIX 变 HCCS）。
+# 例：DP=2 PP=2 TP=4 用 0,1,2,3,8,9,10,11,4,5,6,7,12,13,14,15。
+# 注意 ACL 只接受单调递增的 ASCEND_RT_VISIBLE_DEVICES，全局 env 重排会
+# aclInit 107001；必须走 --device-ids 的按 DP rank 切片。
+DEVICE_IDS_ARG=()
+[ -n "${STEP5_DEVICE_IDS:-}" ] && DEVICE_IDS_ARG=(--device-ids "$STEP5_DEVICE_IDS")
 PROF_ARG=()
 [ -n "${VLLM_PROF_DIR:-}" ] && PROF_ARG=(--profiler-config "{\"profiler\": \"torch\", \"torch_profiler_dir\": \"$VLLM_PROF_DIR\", \"torch_profiler_with_stack\": false, \"torch_profiler_use_gzip\": true}")
 
@@ -115,7 +126,7 @@ fi
 if [ "${STEP5_KEEP_TRITON_CACHE:-0}" != "1" ]; then
   rm -rf "${HOME}/.triton/cache"
 fi
-find /dev/shm -maxdepth 1 \( -name "torch_*" -o -name "vllm_*" \) -delete 2>/dev/null
+find /dev/shm -maxdepth 1 \( -name "torch_*" -o -name "vllm_*" -o -name "step5_pp_tok_v1*" \) -delete 2>/dev/null
 
 echo "[step5] mode=$MODE model=$MODEL config=$HF_CONFIG vendor=${ASCEND_CUSTOM_OPP_PATH:-none} port=$PORT capture=$CAPTURE"
 echo "[step5] blocking=${ASCEND_LAUNCH_BLOCKING:-unset} taskq=$TASK_QUEUE_ENABLE fuse_qknorm=${VLLM_STEP4_FUSE_QK_NORM_ROPE:-default}"
@@ -125,7 +136,9 @@ COMMON=(
   --served-model-name "$STEP5_SERVED_NAME"
   --tensor-parallel-size "$TP"
   --pipeline-parallel-size "$PP"
+  "${DP_ARG[@]}"
   --distributed-executor-backend mp
+  "${DEVICE_IDS_ARG[@]}"
   --port "$PORT"
   --max-model-len "$MAXLEN"
   --max-num-batched-tokens "$MBT"

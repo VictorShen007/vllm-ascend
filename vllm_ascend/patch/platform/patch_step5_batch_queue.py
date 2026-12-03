@@ -45,9 +45,15 @@ def _step5_pp_shm_on() -> bool:
     return os.environ.get("VLLM_STEP5_PP_SHM", "1") != "0"
 
 
-def _batches_default() -> int:
+def _batches_default(pp_size: int | None = None) -> int:
     # 11-30 用户拍板默认 6（历史 −0.7ms；KV 356,161→311,932，仍高于
     # 16×16K 的 262k 下限）。env=0 回退上游；5 可显式回退旧默认。
+    # 2026-12-01：run-ahead（MCB>pp）只在 PP=4 的默认栈上验证过；PP=2/PP=1
+    # 下引擎乐观计数器与 output 消费节奏错位，会进入 discard 死循环（采样被
+    # 反复丢弃、客户端无 token），且 MCB=6 还会把 KV 从 436k 压到 219k。
+    # 其它 PP 尺寸默认走上游队列深度；显式 env 仍可覆盖（仅调试用）。
+    if pp_size is not None and int(pp_size) != 4:
+        return 0
     return 6 if _step5_pp_shm_on() else 0
 
 
@@ -75,9 +81,14 @@ def _apply() -> None:
 
     def _max_concurrent_batches(self) -> int:
         try:
+            pp_size = int(self.parallel_config.pipeline_parallel_size)
+        except Exception:
+            pp_size = None
+        try:
             override = int(
                 os.environ.get(
-                    "VLLM_STEP5_MAX_CONCURRENT_BATCHES", str(_batches_default())
+                    "VLLM_STEP5_MAX_CONCURRENT_BATCHES",
+                    str(_batches_default(pp_size)),
                 )
                 or "0"
             )
