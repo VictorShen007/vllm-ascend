@@ -13,15 +13,21 @@
 ```bash
 # 起服（默认 tag = profile 名；KEEP_TRITON_CACHE=1 已内置，避免冷 cache 首轮误判）
 bash scripts/start/deploy_pp4.sh                # TP4×PP4（默认形态）
-bash scripts/start/deploy_pp2.sh                # TP8×PP2（shm=0 性能档）
-bash scripts/start/deploy_pp1.sh                # TP16×PP1（131K 长上下文）
+bash scripts/start/deploy_pp2.sh                # TP8×PP2，TPS 优先档（decode cap32）
+bash scripts/start/deploy_pp1.sh                # TP16×PP1，TPS 优先档（decode cap64）
 bash scripts/start/deploy_dp2.sh                # DP2×PP2×TP4（EP8 + 拓扑重排）
 
+# 低时延替代档（decode cap16，TPS 低但 ITL 最低）
+bash scripts/start/deploy_pp2_lat.sh            # PP2 ITL ~58.8ms / TPS ~513
+bash scripts/start/deploy_pp1_lat.sh            # PP1 ITL ~57.5ms / TPS ~261
+
 # 验收（服务保持在跑；脚本只读 + 压测，不会重启）
-bash scripts/verify/verify_pp4.sh               # 依次: 指纹 -> KV -> prefill -> decode -> cap -> long_smoke
-bash scripts/verify/verify_pp2.sh
-bash scripts/verify/verify_pp1.sh
+bash scripts/verify/verify_pp4.sh               # 依次: 指纹 -> KV -> prefill -> decode -> accept -> cap -> long_smoke
+bash scripts/verify/verify_pp2.sh               # 对应 deploy_pp2.sh（cap32）
+bash scripts/verify/verify_pp1.sh               # 对应 deploy_pp1.sh（cap64）
 bash scripts/verify/verify_dp2.sh
+bash scripts/verify/verify_pp2_lat.sh           # 对应 deploy_pp2_lat.sh
+bash scripts/verify/verify_pp1_lat.sh           # 对应 deploy_pp1_lat.sh
 ```
 
 自定义 tag / 覆盖参数（KEY=VAL 必须放在 tag 之后，export 会被 `start_only` 的硬编码默认覆盖）：
@@ -45,15 +51,30 @@ DRY_RUN=1 bash scripts/start/deploy_dp2.sh
 统一口径：MAXLEN=131072、MAXSEQS=32、capture=4,8,16,32,64、MTP K=3、图模式；
 decode = bs16 / in 16K / out 1K × 3 轮；prefill = bs16 / 16K / out 1 token。
 
-| profile | 拓扑 / 关键参数 | GMU | KV（tokens） | prefill | decode ITL p50 | decode TPS | accept mean_len |
-|---|---|---:|---:|---:|---:|---:|---:|
-| `pp4` | TP=4 PP=4，partition 26,24,23,19，MCB=6 | 0.92 | 380,808 | 15,429 | 65.9ms | 908 | 2.82 |
-| `pp2` | TP=8 PP=2，partition 46,46，**shm=0** | 0.92 | 507,271 | 11,292 | 58.8ms | 513（cap16） | 2.71 |
-| `pp1` | TP=16 PP=1，partition 92，capture 必含 64 | 0.92 | 296,683 | 6,571 | 57.5ms | 261（bs16） | 2.82 |
-| `dp2` | DP=2 PP=2 TP=4，EP=1，`--device-ids` 重排 | 0.90 | 481,144（聚合） | ~10,700（方差 8.4–10.9k） | 69.5–70.1ms | 849–881 | 2.60 |
+| profile | 拓扑 / decode cap | GMU | KV（tokens） | prefill | decode ITL p50 | decode TPS | coverage | accept mean_len |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `pp4` | TP=4 PP=4， partition 26,24,23,19，MCB=6，cap16 | 0.92 | 380,808 | 15,427 | 64.88ms | 942.9 | 0.962 | 2.82 |
+| `pp2` | TP=8 PP=2，shm=0，**cap32**，capture 4,8,16,40,64 | 0.92 | 507,271 | 11,279 | **82.75ms** | **739.5** | **0.936** | 2.76 |
+| `pp2_lat` | 同上，cap16，capture 4,8,16,32,64 | 0.92 | 507,271 | 11,024 | 59.51ms | 495.5 | 0.466 | 2.68 |
+| `pp1` | TP=16 PP=1，partition 92，**cap64**，capture 含 64 | 0.92 | 296,683 | 6,565 | **78.78ms** | **792.2** | **0.930** | 2.84 |
+| `pp1_lat` | 同上，cap16 | 0.92 | 296,746 | 6,572 | 56.88ms | 253.1 | 0.214 | 2.82 |
+| `dp2` | DP=2 PP=2 TP=4，EP=1，`--device-ids` 重排，cap16 | 0.90 | 481,208（聚合） | ~10,700（方差 8.4–10.9k） | 69.5–70.1ms | 831–881 | 0.958 | 2.74 |
 
 prefill 门禁：PP4=15,078（标准），PP2=10,500，PP1=6,370，DP2=9,000（DP2 低轮
-8.4k 是已知方差，门禁按低包络取）。
+8.4k 是已知方差，门禁按低包络取）。cap16 的 PP2/PP1 coverage 只有 0.466/0.214，
+说明 bs16 并不是真 16 并发；TPS 档 cap32/cap64 的 coverage 0.930–0.936 才是真 bs16。
+
+### decode admission cap 档位（保 TPS 牺牲 ITL）
+
+`VLLM_STEP5_DECODE_TOKEN_CAP` 控制每 engine step 的 decode token 预算（默认 16）：
+
+- 每 step 请求数 ≈ cap/4（MTP K=3 时每请求 ~4 token），在飞解码请求 ≈ (cap/4) × pp；
+- cap 提高 → 并发提高 → TPS 升、ITL 升；16 并发下 PP2 的最优是 **cap32**（cap64 预测
+  128ms/464 TPS，反而更差）；PP1 的最优是 **cap64**（16 请求全在飞）。
+- **cap32 的 32-token 稳态图有数值退化**（long_smoke 循环），PP2 必须把 capture 里的
+  32 换成 40（`4,8,16,40,64`，32 token pad 到 40 桶）；PP1 cap32 同样坏（8/16 bad=2），
+  因此 PP1 提 TPS 用 **cap64**。
+- 默认 `deploy_pp2.sh`/`deploy_pp1.sh` 已切到 TPS 优先档；要最低 ITL 用 `*_lat`。
 
 ### 指标说明
 
@@ -64,6 +85,9 @@ prefill 门禁：PP4=15,078（标准），PP2=10,500，PP1=6,370，DP2=9,000（D
   `vllm:spec_decode_num_drafts_total` 与 `vllm:spec_decode_num_accepted_tokens_total`
   在 decode 3 轮前后的差值：`mean_len` = 每个 draft step 平均接受的 token 数（K=3），
   括号内 `pos0/pos1/pos2` = 逐位置接受率；`mean_len/K` = 整体采信率。
+- **`coverage`** = `decode_window_tokens / total_decode_candidate_tokens`（0–1）。
+  cap16 时 PP2/PP1 的 coverage 只有 ~0.47/~0.22，说明 bs16 实际只有 8/4 个请求在飞，
+  **测到的不是真 bs16 吞吐**；TPS 档 cap32/cap64 的 coverage 应 ~0.90。
 
 ### 各形态的坑（脚本已处理，手工改参数时注意）
 

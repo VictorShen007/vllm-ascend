@@ -8,7 +8,8 @@
 #   capture=4,8,16,32,64（图模式、MTP K=3）。
 #
 # 用法:
-#   step5_deploy_profile <pp4|pp2|pp1|dp2> [tag] [KEY=VAL ...]
+#   step5_deploy_profile <pp4|pp2|pp1|dp2|pp2_lat|pp1_lat> [tag] [KEY=VAL ...]
+#   pp2/pp1 默认是 TPS 优先档（decode cap32/cap64）；*_lat 是 cap16 低时延档。
 #   - tag 省略时默认与 profile 同名；
 #   - KEY=VAL 追加在 profile 参数之后，可覆盖任何默认（如 GMU=0.95）；
 #     注意导出型 env 会被 start_only 里硬编码的默认覆盖，必须放在 tag 之后。
@@ -33,17 +34,36 @@ step5_deploy_profile() {
             STEP5_CAPTURE_SIZES=4,8,16,32,64)
       ref="prefill 15,429 / ITL 65.9ms / TPS 908"
       ;;
-    pp2)
-      # shm=0 是性能档（ring 关闭）；功能档可去掉 VLLM_STEP5_PP_SHM=0
+    pp2|pp2_lat)
+      # TPS 优先档 = decode cap32：每 step 8 个请求在飞，TPS 513→736；
+      # 代价 ITL 58.8→82.7ms。cap32 的 32-token 稳态图有数值退化，必须把
+      # capture 桶 32 换成 40（12-02 §13.5 决定性 A/B）；_lat = cap16 低时延档。
+      local cap=32 capsize=4,8,16,40,64
+      if [ "$profile" = "pp2_lat" ]; then cap=16; capsize=4,8,16,32,64; fi
+      # shm=0：关闭 PP token ring（PP2 功能档可去掉该 env）
       args=(TP=8 PP=2 STEP5_PP_PARTITION=46,46 GMU=0.92 VLLM_STEP5_PP_SHM=0
-            STEP5_CAPTURE_SIZES=4,8,16,32,64)
-      ref="prefill 11,292 / ITL 58.8ms / TPS 513（cap16, shm=0）"
+            VLLM_STEP5_DECODE_TOKEN_CAP=$cap STEP5_CAPTURE_SIZES=$capsize)
+      if [ "$profile" = "pp2_lat" ]; then
+        ref="prefill 11,292 / ITL 58.8ms / TPS 513（cap16, shm=0）"
+      else
+        ref="prefill 11,3xx / ITL 82.7ms / TPS 736（cap32, capture 4,8,16,40,64）"
+      fi
       ;;
-    pp1)
-      # capture 必须含 64（MTP K=3 下 bs16 解码需要 64-token 图）
+    pp1|pp1_lat)
+      # capture 必须含 64（MTP K=3 下 bs16 解码需要 64-token 图）。
+      # TPS 优先档 = decode cap64：16 个请求全在飞，TPS 261→~750；
+      # 代价 ITL 57.5→79.5ms。cap32 的 32-token 图会退化（long_smoke 8/16 bad=2），
+      # 因此 PP1 提 TPS 要用 cap64 而不是 cap32。
+      local cap=64
+      if [ "$profile" = "pp1_lat" ]; then cap=16; fi
       args=(TP=16 PP=1 STEP5_PP_PARTITION=92 GMU=0.92
+            VLLM_STEP5_DECODE_TOKEN_CAP=$cap
             STEP5_CAPTURE_SIZES=4,8,16,32,64)
-      ref="prefill 6,571 / ITL 57.5ms / TPS 261（bs16, guard=1.0）"
+      if [ "$profile" = "pp1_lat" ]; then
+        ref="prefill 6,571 / ITL 57.5ms / TPS 261（cap16, bs16, guard=1.0）"
+      else
+        ref="prefill 6,57x / ITL 79.5ms / TPS ~750（cap64, bs16, guard=1.0）"
+      fi
       ;;
     dp2)
       # 拓扑重排：同一 PP stage 的两份 DP 副本放进同一个 8 卡 HCCS 岛
@@ -53,7 +73,7 @@ step5_deploy_profile() {
       ref="prefill ~10,700 / ITL 69.5-70.1ms / TPS 849-881（拓扑重排）"
       ;;
     *)
-      echo "[deploy] unknown profile=$profile (use pp4|pp2|pp1|dp2)" >&2
+      echo "[deploy] unknown profile=$profile (use pp4|pp2|pp1|dp2|pp2_lat|pp1_lat)" >&2
       return 2
       ;;
   esac

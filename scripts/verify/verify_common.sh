@@ -26,12 +26,16 @@ step5_verify_profile() {
     pp4) TP=4;  PP=4; DP=1; B=16; EXPECT_KV=380808; PREFILL_GATE=15078
          EXP_ITL=65.9; EXP_TPS=908 ;;
     pp2) TP=8;  PP=2; DP=1; B=16; EXPECT_KV=507271; PREFILL_GATE=10500
+         EXP_ITL=82.7; EXP_TPS=736 ;;
+    pp2_lat) TP=8; PP=2; DP=1; B=16; EXPECT_KV=507271; PREFILL_GATE=10500
          EXP_ITL=58.8; EXP_TPS=513 ;;
     pp1) TP=16; PP=1; DP=1; B=16; EXPECT_KV=296683; PREFILL_GATE=6370
+         EXP_ITL=79.5; EXP_TPS=750 ;;
+    pp1_lat) TP=16; PP=1; DP=1; B=16; EXPECT_KV=296683; PREFILL_GATE=6370
          EXP_ITL=57.5; EXP_TPS=261 ;;
     dp2) TP=4;  PP=2; DP=2; B=16; EXPECT_KV=481144; PREFILL_GATE=9000
          EXP_ITL=70.0; EXP_TPS=860 ;;
-    *) echo "[verify] unknown profile=$profile (use pp4|pp2|pp1|dp2)" >&2; return 2 ;;
+    *) echo "[verify] unknown profile=$profile (use pp4|pp2|pp1|dp2|pp2_lat|pp1_lat)" >&2; return 2 ;;
   esac
 
   local PORT=${PORT:-$STEP5_BENCH_PORT}
@@ -146,7 +150,7 @@ PY
   # ---- 5. decode 3 轮（bs B / in16K / out1K） ------------------------------
   log "[step] decode ${B}×16K/1K × 3 轮 ..."
   local HARNESS="$SCRIPTS/benchmark/step5_benchmark_pd_tps.py"
-  if [ "$profile" = "pp1" ]; then
+  case "$profile" in pp1|pp1_lat)
     # PP1@0.92 物理容量 296,683 ≥ bs16@16K 的 278,528，但 stock harness 的
     # 0.9× 保守 guard 会误 skip（12-02 §4.5）。用 guard=1.0 的副本。
     local HDIR="$OUTDIR/harness_guard1p0"
@@ -157,7 +161,7 @@ PY
        "$HDIR/step5_benchmark_pd_tps.py"
     HARNESS="$HDIR/step5_benchmark_pd_tps.py"
     log "[note] PP1 使用 guard=1.0 harness 副本（物理容量判定，非 0.9× 保守值）"
-  fi
+  esac
   local DJ="$OUTDIR/decode.json"
   "$PY" "$HARNESS" \
     --host 127.0.0.1 --port "$PORT" --model "$MODEL" \
@@ -178,13 +182,14 @@ d = json.load(open(sys.argv[1]))
 entry = next((v for k, v in d.items()
               if isinstance(v, dict) and k.startswith("bs")), None)
 if entry is None:
-    print("NO_ENTRY\t0\t0\t0\tno batch entry")
+    print("NO_ENTRY\t0\t0\t0\t0\tno batch entry")
 else:
     print("\t".join([
         str(entry.get("status") or ""),
         f"{float(entry.get('itl_p50') or 0) * 1000:.2f}",
         f"{float(entry.get('decode_tps_e2e_window') or 0):.2f}",
         str(entry.get("complete_requests") or 0),
+        f"{float(entry.get('decode_window_token_coverage') or 0):.3f}",
         str(entry.get("skip_reason") or ""),
     ]))
 PY
@@ -193,17 +198,19 @@ PY
   if [ -z "${metrics:-}" ]; then
     bad "decode 未产出指标；见 $OUTDIR/decode.log"
   else
-    local DSTATUS DITL DTPS DCOMP DSKIP
-    IFS=$'\t' read -r DSTATUS DITL DTPS DCOMP DSKIP <<< "$metrics"
+    local DSTATUS DITL DTPS DCOMP DCOV DSKIP
+    IFS=$'\t' read -r DSTATUS DITL DTPS DCOMP DCOV DSKIP <<< "$metrics"
     DCOMP=${DCOMP:-0}
     if [ "$DSTATUS" != "completed" ]; then
       bad "decode status=$DSTATUS skip=${DSKIP:-none}；见 $OUTDIR/decode.log"
     else
-      log "[ok] decode ITL p50=${DITL}ms  TPS=${DTPS}  complete=${DCOMP}/${B}（参考 ${EXP_ITL}ms / ${EXP_TPS}）"
+      log "[ok] decode ITL p50=${DITL}ms  TPS=${DTPS}  complete=${DCOMP}/${B}  coverage=${DCOV}（参考 ${EXP_ITL}ms / ${EXP_TPS}）"
       awk -v v="$DITL" -v r="$EXP_ITL" 'BEGIN{exit !(v > r * 1.15)}' \
         && warn "ITL 比参考高 >15%（噪声 ±1.3ms；>15% 需排查）"
       awk -v v="$DTPS" -v r="$EXP_TPS" 'BEGIN{exit !(v < r * 0.85)}' \
         && warn "TPS 比参考低 >15%（检查并发/cap/形态）"
+      awk -v c="$DCOV" 'BEGIN{exit !(c < 0.80)}' \
+        && warn "coverage=$DCOV <0.80：bs16 实际没有被 16 个请求填满（decode admission cap 限流）"
       [ "$DCOMP" -eq "$B" ] 2>/dev/null || warn "complete_requests=$DCOMP/$B（有请求未完成）"
     fi
   fi
@@ -265,7 +272,7 @@ PY
   log "=== summary: profile=$profile tag=$tag ==="
   log "  KV        $KV (ref $EXPECT_KV)"
   log "  prefill   ${PREFILL:-?} TPS (gate $PREFILL_GATE)"
-  log "  decode    ITL ${DITL:-?}ms / TPS ${DTPS:-?} (ref ${EXP_ITL}ms / ${EXP_TPS})"
+  log "  decode    ITL ${DITL:-?}ms / TPS ${DTPS:-?} / coverage ${DCOV:-?} (ref ${EXP_ITL}ms / ${EXP_TPS})"
   log "  accept    ${ACC_DETAIL:-?} (mean_len/K=${ACC_RATE:-?}%)"
   log "  cap_check(首都问答) ${cap_pass:-?}"
   log "  long_smoke stopped=${long_stopped:-?}/16 bad=${long_bad:-?}"
