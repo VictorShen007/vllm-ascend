@@ -30,6 +30,11 @@ def router_mm_enabled() -> bool:
     return _ENABLED and HAS_TRITON
 
 
+def _router_block_m(m: int) -> int:
+    """``BLOCK_M`` must cover every row: the kernel has no loop over M."""
+    return 16 if m <= 16 else triton.next_power_of_2(m)
+
+
 @triton.jit
 def _router_logits_kernel(
     a_ptr, b_ptr, c_ptr,
@@ -79,12 +84,19 @@ def step5_router_logits(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor |
     block_k = _BK or 256
     if k % block_k:
         return None
+    # The kernel has no loop over M: BLOCK_M must cover every row or the tail
+    # rows are silently left unwritten (out is torch.empty).  The 12-02
+    # bucket-32 degeneration traced back here: the capture-32 graph runs with
+    # m=32 while BLOCK_M was pinned to 16, so rows 16-31 (half the requests'
+    # MTP rows) read stale routing.  16/40/64 buckets were clean because
+    # m=16 fits one block and 40/64 fall back to the vendor gate.
+    block_m = _router_block_m(m)
     out = torch.empty((m, n), dtype=torch.float32, device=x.device)
     _router_logits_kernel[(triton.cdiv(n, block_n),)](
         x, weight, out, m, n, k,
         x.stride(0), x.stride(1),
         weight.stride(0), weight.stride(1),
         out.stride(0), out.stride(1),
-        BLOCK_M=16, BLOCK_N=block_n, BLOCK_K=block_k,
+        BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=block_k,
     )
     return out
