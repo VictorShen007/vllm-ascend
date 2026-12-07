@@ -1,0 +1,18 @@
+OK  req0  finish=length  tokens=2048  loop=None tail='is: - if 24/d even and >2: 2^d - if 24/d=2: 1'
+OK  req1  finish=stop    tokens=569   loop=None tail='only positive integer is \\(n=1\\). Therefore, the sum is \\[ \\boxed{1}. \\]'
+OK  req2  finish=stop    tokens=683   loop=None tail='of positive divisors is \\[ (6+1)(2+1)(2+1)=7\\cdot 3\\cdot 3=63 \\] \\[ \\boxed{63} \\]'
+OK  req3  finish=stop    tokens=1060  loop=None tail='\\pmod 8 \\] So \\(k=6\\), giving \\[ x=125(6)+26=776 \\] \\[ \\boxed{776} \\]'
+OK  req4  finish=length  tokens=2048  loop=None tail='k=8, gcd=8, components length 3. Edges step 8 on each coset modulo'
+OK  req5  finish=stop    tokens=583   loop=None tail='only positive integer is \\(n=1\\), so the sum is \\[ \\boxed{1}. \\]'
+OK  req6  finish=stop    tokens=746   loop=None tail='3=63 \\] Therefore, the number of ordered pairs is \\[ \\boxed{63} \\]'
+OK  req7  finish=stop    tokens=843   loop=None tail='\\pmod 8 \\] So \\(k=6\\), giving \\[ x=125(6)+26=776 \\] \\[ \\boxed{776} \\]'
+OK  req8  finish=length  tokens=2048  loop=None tail='drawing for this length is a perfect matching of this graph. If'
+OK  req9  finish=stop    tokens=572   loop=None tail='So the sum of all such positive integers is \\[ \\boxed{1}. \\]'
+OK  req10 finish=stop    tokens=631   loop=None tail='3=63 \\] Therefore, the number of ordered pairs is \\[ \\boxed{63} \\]'
+OK  req11 finish=stop    tokens=1139  loop=None tail='\\pmod 8. \\] Take \\(k=6\\). Then \\[ x=125(6)+26=750+26=776. \\] \\[ \\boxed{776} \\]'
+OK  req12 finish=length  tokens=2048  loop=None tail='would L=1 but d=12? Actually d=12 graph 12 2-vertex components. g=12 L=2'
+OK  req13 finish=stop    tokens=587   loop=None tail='only positive integer is \\(n=1\\), so the sum is \\[ \\boxed{1}. \\]'
+OK  req14 finish=stop    tokens=695   loop=None tail='3=63 \\] Therefore, the number of ordered pairs is \\[ \\boxed{63} \\]'
+OK  req15 finish=stop    tokens=831   loop=None tail='\\pmod 8 \\] So \\(k=6\\), giving \\[ x=125(6)+26=776 \\] \\[ \\boxed{776} \\]'
+
+[long_smoke] n=16 tokens>=2048 stopped=12 (12/16, min 8) bad=0

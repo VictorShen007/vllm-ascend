@@ -1,0 +1,18 @@
+OK  req0  finish=length  tokens=2048  loop=None tail='(8). Yes equilateral triangle inscribed. There are 8 such triangles (cosets mod'
+OK  req1  finish=stop    tokens=556   loop=None tail='and \\(2\\mid 4\\). Therefore the only solution is \\(n=1\\). \\[ \\boxed{1} \\]'
+OK  req2  finish=stop    tokens=606   loop=None tail='3=63 \\] Therefore, the number of ordered pairs is \\[ \\boxed{63} \\]'
+OK  req3  finish=stop    tokens=1291  loop=None tail='\\equiv 6 \\pmod 8 \\] So: \\[ x=125(6)+26=776 \\] \\[ \\boxed{776} \\]'
+OK  req4  finish=length  tokens=2048  loop=None tail='3 4 5 6 7 8 9 10 11 12 d: 1'
+OK  req5  finish=stop    tokens=633   loop=None tail='only positive integer is \\(n=1\\), so the sum is \\[ \\boxed{1}. \\]'
+OK  req6  finish=stop    tokens=607   loop=None tail='3=63 \\] Therefore, the number of ordered pairs is \\[ \\boxed{63} \\]'
+OK  req7  finish=stop    tokens=1050  loop=None tail='+ 125(6) = 776 \\] Therefore, the remainder is: \\[ \\boxed{776} \\]'
+OK  req8  finish=length  tokens=2048  loop=None tail='9 10 11 12 gcd(24,k): 1 2 3 4 1 6 1'
+OK  req9  finish=stop    tokens=626   loop=None tail='Therefore, the sum of all such positive integers is \\[ \\boxed{1}. \\]'
+OK  req10 finish=stop    tokens=704   loop=None tail='3=63 \\] Therefore, the number of ordered pairs is \\[ \\boxed{63} \\]'
+OK  req11 finish=stop    tokens=965   loop=None tail='\\[ x = 26 + 125(6) = 776 \\] \\[ \\boxed{776} \\]'
+OK  req12 finish=length  tokens=2048  loop=None tail='the set of vertices of a regular 24-gon. Find the number of'
+OK  req13 finish=stop    tokens=465   loop=None tail='only positive integer is \\(n=1\\), and the sum is \\[ \\boxed{1}. \\]'
+OK  req14 finish=stop    tokens=1273  loop=None tail='pair \\((a,b)\\), so the number of ordered pairs is \\[ \\boxed{63} \\]'
+OK  req15 finish=stop    tokens=1532  loop=None tail='\\equiv 6 \\pmod 8 \\] Thus, \\[ x=26+125(6)=776 \\] \\[ \\boxed{776} \\]'
+
+[long_smoke] n=16 tokens>=2048 stopped=12 (12/16, min 8) bad=0

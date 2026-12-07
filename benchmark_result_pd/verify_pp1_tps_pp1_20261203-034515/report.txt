@@ -1,0 +1,25 @@
+=== Step5 verify: profile=pp1 tag=tps_pp1 ===
+    TP=16 PP=1 DP=1  load=bs16/in16K/out1K  maxlen=131072  port=8000
+    outdir=/data/lyq_pypto/colleague_1112/vllm-ascend/benchmark_result_pd/verify_pp1_tps_pp1_20261203-034515
+[ok] health=200
+[ok] service fingerprint = TP=16 PP=1 DP=1
+[ok] KV=296683 tokens（参考 296683；DP2 为各副本之和）
+[step] prefill gate bs16/16K/out1 ...
+[ok] prefill TPS=6564.60（门禁 6370）
+[step] decode 16×16K/1K × 3 轮 ...
+[note] PP1 使用 guard=1.0 harness 副本（物理容量判定，非 0.9× 保守值）
+[ok] decode ITL p50=78.78ms  TPS=792.19  complete=16/16  coverage=0.930（参考 79.5ms / 750）
+[ok] accept mean_len=2.84 (pos0=98.9%, pos1=93.8%, pos2=90.9%)（mean_len/K = 94.7%，K=3）
+[step] cap_check（首都问答短答）n=16 ...
+[FAIL] cap_check 未产出结果；见 /data/lyq_pypto/colleague_1112/vllm-ascend/benchmark_result_pd/verify_pp1_tps_pp1_20261203-034515/cap_check.log
+[step] long_smoke n=16 tokens>=2048 ...
+[FAIL] long_smoke 未产出汇总（rc=1）；见 /data/lyq_pypto/colleague_1112/vllm-ascend/benchmark_result_pd/verify_pp1_tps_pp1_20261203-034515/long_smoke.log
+
+=== summary: profile=pp1 tag=tps_pp1 ===
+  KV        296683 (ref 296683)
+  prefill   6564.60 TPS (gate 6370)
+  decode    ITL 78.78ms / TPS 792.19 / coverage 0.930 (ref 79.5ms / 750)
+  accept    mean_len=2.84 (pos0=98.9%, pos1=93.8%, pos2=90.9%) (mean_len/K=94.7%)
+  cap_check(首都问答) ?
+  long_smoke stopped=?/16 bad=?
+VERDICT=FAIL  report=/data/lyq_pypto/colleague_1112/vllm-ascend/benchmark_result_pd/verify_pp1_tps_pp1_20261203-034515/report.txt

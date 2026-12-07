@@ -1,0 +1,7 @@
+[prefill-gate] port=8000 model=step5-preview-b kv=296683 maxlen=131072 mbt=16384 batches=[16]
+[prefill-gate] outdir=/data/lyq_pypto/colleague_1112/vllm-ascend/benchmark_result_pd/verify_pp1_tps_pp1_20261203-034515/prefill_gate_tps_pp1_verify_20261203-034515
+=== PREFILL bs16 (warmup) ===
+=== PREFILL bs16 ===
+    Prefill TPS: 6559.02, Decode TPS E2E Window: 0.00
+    Prefill TPS: 6569.12, Decode TPS E2E Window: 0.00
+    Prefill TPS: 6560.07, Decode TPS E2E Window: 0.00

@@ -1,0 +1,91 @@
+vLLM Prefill/Decode TPS Benchmark
+Target service: 127.0.0.1:8000
+Model: step5-preview-b
+Batch sizes: [16]
+Input lengths: [16384]
+Output lengths: [1024]
+Iterations: 3
+Statistics iterations: last 3 of 3
+Max connections: 1024
+Request timeouts: total=900s, connect=30s, read=900s
+Failure cleanup: mode=off, timeout=300s, poll=5s
+Parallel config: TP=8, PP=2, EP=1, DP=1
+Request logprobs: None
+Return token IDs: False
+Set weight_version: None
+
+💡 Enhanced Streaming API mode:
+   - Uses explicit output_lens from the benchmark configuration
+   - Gets max_seq_len from server_info endpoint automatically
+   - Uses streaming API with precise timestamp analysis
+   - Simplified logging for cleaner output
+Forcing return_token_ids=true because TPS token counting requires token_ids in streaming chunks.
+Loaded transformer config from: /data/lyq_pypto/colleague_1112/vllm-ascend/scripts/start/hf-config/config.json
+GPU FLOPS: 350.0 TFLOPS per GPU
+Prefill GPU FLOPS: 5600.0 TFLOPS total, Decode GPU FLOPS: 5600.0 TFLOPS total
+Health check response: 200
+Successfully connected to service 127.0.0.1:8000
+Using streaming API with random prompts for each request
+Return token IDs: True
+KV cache capacity source: --num-kv-cache CLI override, DP size: 1, Total KV cache size: 507271
+KV cache capacity source: --num-kv-cache CLI override
+  === Diagnostics (batch_size=16, input_len=1024) ===
+  decode_tps_e2e_window=217.06 tok/s (window=0.1705s, tokens=37, coverage=0.257)
+  ITL: avg=61.31ms, p50=53.44ms, p90=79.74ms, p99=80.57ms, samples=13
+  Token count: total=160, decode_candidates=144
+  Response chunk tokens: avg=1.63, p50=1.00, p90=3.00, max=4
+  Decode window quality: valid=True, token_coverage=0.257, duration=0.1705s, issues=[]
+
+Progress: 1/1
+Test configuration: batch_size=16, input_len=16384, max_tokens=1024 (auto-calculated)
+  Iteration 1/3
+  === Diagnostics (batch_size=16, input_len=16384) ===
+  decode_tps_e2e_window=513.91 tok/s (window=14.8197s, tokens=7616, coverage=0.465)
+  ITL: avg=59.28ms, p50=58.99ms, p90=60.52ms, p99=68.31ms, samples=1994
+  Token count: total=16384, decode_candidates=16368
+  Response chunk tokens: avg=3.68, p50=4.00, p90=4.00, max=4
+  Decode window quality: valid=True, token_coverage=0.465, duration=14.8197s, issues=[]
+  Prefill TPS: 10589.86, Decode TPS E2E Window: 513.91
+  Iteration 2/3
+  === Diagnostics (batch_size=16, input_len=16384) ===
+  decode_tps_e2e_window=512.05 tok/s (window=14.8519s, tokens=7605, coverage=0.465)
+  ITL: avg=59.64ms, p50=59.28ms, p90=60.63ms, p99=73.14ms, samples=1986
+  Token count: total=16384, decode_candidates=16368
+  Response chunk tokens: avg=3.81, p50=4.00, p90=4.00, max=4
+  Decode window quality: valid=True, token_coverage=0.465, duration=14.8519s, issues=[]
+  Prefill TPS: 11033.49, Decode TPS E2E Window: 512.05
+  Iteration 3/3
+  === Diagnostics (batch_size=16, input_len=16384) ===
+  decode_tps_e2e_window=511.93 tok/s (window=14.9064s, tokens=7631, coverage=0.466)
+  ITL: avg=59.63ms, p50=59.38ms, p90=60.61ms, p99=71.63ms, samples=1994
+  Token count: total=16384, decode_candidates=16368
+  Response chunk tokens: avg=3.61, p50=4.00, p90=4.00, max=4
+  Decode window quality: valid=True, token_coverage=0.466, duration=14.9064s, issues=[]
+  Prefill TPS: 11054.23, Decode TPS E2E Window: 511.93
+  Accept: mean_len=2.71 (pos0=98.7%, pos1=87.2%, pos2=85.5%)
+  Results: Prefill TPS=10892.53, Decode TPS E2E Window=512.63
+  FLOPS: Prefill=17803.79 TFLOPS, Decode=1.24 TFLOPs
+  MFU: Prefill=13.41%, Decode=0.37%
+
+========================================================================================================================
+Benchmark Results
+========================================================================================================================
+Model: step5-preview-b
+System Config: TP=8, PP=2, EP=1, DP=1, Precision=bf16
+Memory: KV Cache=507271, GPU Util=90.0%
+GPU FLOPS: 350 TFLOPS/GPU, 5600 TFLOPS total
+Stage GPU FLOPS: Prefill=5600, Decode=5600
+
+Config                    Prefill                             Decode                             
+                          TPS      Lat(s)   FLOPS    MFU      TPS      Lat(s)   FLOPS    MFU     
+------------------------------------------------------------------------------------------------------------------------
+bs16_input16384_output1024 10892.5  23.7144  17803.79 13.41%   512.6    0.0595   1.24     0.37%   
+
+Results saved to: /data/lyq_pypto/colleague_1112/vllm-ascend/benchmark_result_pd/verify_pp2_sweep_pp2_0218_20261203-022046/decode.json
+
+Benchmark completed!
+
+💡 Performance notes:
+   - output_lens were taken directly from the CLI/config
+   - max_seq_len retrieved from server configuration
+   - Simplified logging for better readability

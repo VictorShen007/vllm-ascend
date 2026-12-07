@@ -1,0 +1,22 @@
+=== Step5 verify: profile=pp2 tag=sweep_pp2_0218 ===
+    TP=8 PP=2 DP=1  load=bs16/in16K/out1K  maxlen=131072  port=8000
+    outdir=/data/lyq_pypto/colleague_1112/vllm-ascend/benchmark_result_pd/verify_pp2_sweep_pp2_0218_20261203-022046
+[ok] health=200
+[ok] service fingerprint = TP=8 PP=2 DP=1
+[ok] KV=507271 tokens（参考 507271；DP2 为各副本之和）
+[step] prefill gate bs16/16K/out1 ...
+[FAIL] prefill TPS=10706.33 < 门禁 10950
+[step] decode 16×16K/1K × 3 轮 ...
+[ok] decode ITL p50=59.22ms  TPS=512.63  complete=16/16（参考 58.8ms / 513）
+[step] cap_check n=16 ...
+[ok] cap_check 15/16（基线 15-16/16）
+[step] long_smoke n=16 tokens>=2048 ...
+[ok] long_smoke stopped=12/16 bad=0（基线 12/16；rc=0）
+
+=== summary: profile=pp2 tag=sweep_pp2_0218 ===
+  KV        507271 (ref 507271)
+  prefill   10706.33 TPS (gate 10950)
+  decode    ITL 59.22ms / TPS 512.63 (ref 58.8ms / 513)
+  cap_check 15/16
+  long_smoke stopped=12/16 bad=0
+VERDICT=FAIL  report=/data/lyq_pypto/colleague_1112/vllm-ascend/benchmark_result_pd/verify_pp2_sweep_pp2_0218_20261203-022046/report.txt
