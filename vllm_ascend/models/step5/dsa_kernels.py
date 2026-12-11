@@ -59,6 +59,38 @@ PROXY_DIM = 256
 # the single-block-per-chunk path.
 _SEG_PARALLEL = os.environ.get("VLLM_STEP5_SEG_PARALLEL", "1") != "0"
 
+# 12-08: bound the Triton specializations of the indexer prep scan. `chunk_rows`
+# is derived from the live request shape (`total_tokens`/`seq_k`), so the natural
+# value changes almost every turn; every distinct value compiles/loads a new
+# `_prepare_indexer_segments_scan` module (65 new variants in the 72-minute
+# 12-07 tau^3 window, then `Failed to create the module object`, OPS 207001 /
+# AddMemoryPool). Snapping to a power-of-two ladder keeps `chunk_rows` a multiple
+# of the Q-tile stride (chunk boundaries stay tile-aligned, so the SEG_ALIGNED
+# affine store is unaffected) while bounding the variant set. =0 restores the
+# unbounded natural value.
+_CHUNK_ROWS_BUCKET = os.environ.get("VLLM_STEP5_CHUNK_ROWS_BUCKET", "1") != "0"
+
+# Optional one-line-per-variant trace for validating that the chunk-size ladder
+# actually bounds the specialization set (default off).
+_SCAN_TRACE = os.environ.get("VLLM_STEP5_SCAN_TRACE", "0") == "1"
+_SCAN_TRACE_SEEN: set = set()
+
+
+def _bucket_chunk_rows(chunk_rows: int, rows_per_tile: int) -> int:
+    """Snap a request-derived chunk size up to the next power of two.
+
+    ``rows_per_tile`` is a power of two and ``chunk_rows`` is a multiple of it,
+    so the bucket stays tile-aligned and the masked tail scan keeps the same
+    semantics; only the chunk partition (and therefore the compiled variant)
+    changes.
+    """
+    if chunk_rows <= 0:
+        return chunk_rows
+    value = max(rows_per_tile, chunk_rows)
+    bucket = 1 << (value - 1).bit_length()
+    return max(bucket, rows_per_tile)
+
+
 # S5-indexer（11-19 晚场，从我们 60ms 树移植）：decode/verify 的 batch 很小
 # （groups×rows ≤ 128），64 行 Q tile 里绝大多数是 padding，而带 mask 的、
 # 行索引数据相关的 store 在 910B 上会降级成逐元素标量 store —— 60ms 树实测
@@ -1622,6 +1654,8 @@ def indexer_logits_paged(
     num_cores = properties["num_aicore"]
     q_chunks = min(num_cores // math.gcd(num_cores, num_k_blocks), num_q_tiles)
     chunk_rows = triton.cdiv(num_q_tiles, q_chunks) * (block_m // compute_heads)
+    if _CHUNK_ROWS_BUCKET:
+        chunk_rows = _bucket_chunk_rows(chunk_rows, block_m // compute_heads)
     q_chunks = triton.cdiv(total_tokens * groups, chunk_rows)
     grid = (num_k_blocks * q_chunks,)
     if not get_current_hardware_profile().supports(HardwareCapability.STEP5_FP8_QUERY):
@@ -1805,6 +1839,19 @@ def indexer_logits_paged(
         )
         part_rows = triton.cdiv(chunk_rows + 1, parts)
         part_cap = triton.next_power_of_2(part_rows + 1)
+        if _SCAN_TRACE:
+            _trace_key = (
+                groups, chunk_rows, parts, part_rows, part_cap,
+                min(512, part_cap),
+            )
+            if _trace_key not in _SCAN_TRACE_SEEN:
+                _SCAN_TRACE_SEEN.add(_trace_key)
+                print(
+                    f"[scan-trace] groups={groups} chunk_rows={chunk_rows} "
+                    f"parts={parts} part_rows={part_rows} part_cap={part_cap} "
+                    f"tokens={total_tokens} seq_k={seq_k} q_chunks={q_chunks}",
+                    flush=True,
+                )
         seg_tmp = torch.empty(
             (q_chunks * parts * part_cap,), device=index_q.device, dtype=torch.int32
         )
