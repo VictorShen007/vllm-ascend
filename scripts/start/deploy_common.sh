@@ -3,9 +3,10 @@
 # Step5 四形态部署 profile 公共实现（被 deploy_{pp4,pp2,pp1,dp2}.sh source）
 # =============================================================================
 # 只选参数，不改代码、不复制起服逻辑：真正起服仍是 start_only.sh ->
-# serve_step5_mtp3.sh。四个 profile 固定为 2026-12-02 定版口径：
-#   PP4/PP2/PP1 = GMU 0.92、DP2 = 0.90；MAXLEN=131072、MAXSEQS=32、
-#   capture=4,8,16,32,64（图模式、MTP K=3）。
+# serve_step5_mtp3.sh。四个 profile 定版口径（PP4 于 2026-12-15 更新为并发档）：
+#   PP4/PP2/PP1 = GMU 0.92、DP2 = 0.90；MAXLEN=131072；
+#   PP4 的 MAXSEQS=64 + cap64 + quantum16（2026-12-15 并发统一档），
+#   其余 profile MAXSEQS=32；capture=4,8,16,32,64（图模式、MTP K=3）。
 #
 # 用法:
 #   step5_deploy_profile <pp4|pp2|pp1|dp2|pp2_lat|pp1_lat> [tag] [KEY=VAL ...]
@@ -30,9 +31,19 @@ step5_deploy_profile() {
   local ref=""
   case "$profile" in
     pp4)
+      # 2026-12-15 并发统一档（4/8/16/32/64 同一实例）：
+      #   MAXSEQS=64 让 64 客户端并发都能进调度器；
+      #   cap64 + quantum16 保证每步 decode 只出现 16/32/64-token 整步
+      #   （无 20-token 半截步），bs16 与 cap16 同级（65.1ms/921.7 vs 65.8/917.0）。
+      #   4/8/16 用 16K/1K；32/64 用 8K/4K（16K×32/64 已知 GBSA metadata AICPU
+      #   507018 崩服），矩阵与实测见 scripts/benchmark/bench_concurrency_sweep.sh。
       args=(TP=4 PP=4 STEP5_PP_PARTITION=26,24,23,19 GMU=0.92
+            MAXSEQS=64
+            VLLM_STEP5_MAX_CONCURRENT_BATCHES=6
+            VLLM_STEP5_DECODE_TOKEN_CAP=64
+            VLLM_STEP5_DECODE_QUANTUM_TOKENS=16
             STEP5_CAPTURE_SIZES=4,8,16,32,64)
-      ref="prefill 15,429 / ITL 65.9ms / TPS 908"
+      ref="bs16/16K/1K：ITL 65.1ms / TPS 921.7（cap64+quantum16，§11）；并发档见 bench_concurrency_sweep.sh"
       ;;
     pp2|pp2_lat)
       # TPS 优先档 = decode cap32：每 step 8 个请求在飞，TPS 513→~807；
