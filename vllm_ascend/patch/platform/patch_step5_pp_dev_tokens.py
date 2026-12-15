@@ -53,20 +53,34 @@ from functools import wraps
 
 from vllm.logger import logger
 
-_FTRACE = os.environ.get("VLLM_STEP5_PP_SHM_TRACE", "0") == "1"
+# Scheduler-side fence trace (FIRST/OUT anchors -> /data/lyq_pypto/fence_trace.log).
+# Kept separate from the worker-side ``VLLM_STEP5_PP_SHM_TRACE`` so the transition
+# can be observed WITHOUT the per-step file I/O that suppresses run-ahead:
+# ``VLLM_STEP5_SHMFENCE_TRACE=1`` alone leaves the worker trace off.  Unset keeps
+# the historical behaviour (both traces share the PP_SHM_TRACE switch).
+_FTRACE = (
+    os.environ.get(
+        "VLLM_STEP5_SHMFENCE_TRACE",
+        os.environ.get("VLLM_STEP5_PP_SHM_TRACE", "0"),
+    )
+    == "1"
+)
 _FTRACE_LINES = 0
+# Line budget (one line per FIRST/OUT event).  The 500 default is enough for the
+# first round only; raise it when several rounds' transition anchors are wanted.
+_FTRACE_N = int(os.environ.get("VLLM_STEP5_SHMFENCE_TRACE_N", "500"))
 
 
 def _ftrace(msg: str) -> None:
     global _FTRACE_LINES
-    if not _FTRACE or _FTRACE_LINES >= 500:
+    if not _FTRACE or _FTRACE_LINES >= _FTRACE_N:
         return
     _FTRACE_LINES += 1
     try:
         with open("/data/lyq_pypto/fence_trace.log", "a") as fh:
             fh.write(f"{time.monotonic_ns()} {msg}\n")
     except Exception:
-        _FTRACE_LINES = 500
+        _FTRACE_LINES = _FTRACE_N
 
 _ENABLED = (
     os.environ.get("VLLM_STEP5_PP_DEV_TOKENS", "0") == "1"

@@ -62,10 +62,54 @@ from vllm.logger import logger
 
 _PATCHED = False
 
+# TEMP(12-15): per-step admission trace for the prefill->decode transition
+# (diagnostic only).  ``VLLM_STEP5_DECODE_CAP_STEPS=1`` logs one line per engine
+# step (step, eligible candidates, admitted, fenced ids, admitted tokens) until
+# ``VLLM_STEP5_DECODE_CAP_STEPS_MAX`` lines (default 2000).  The 100-step
+# ``_record_stats`` window is too coarse to see the one-step fence that starts
+# the PP handshake phase (12-14 finding).
+_STEPS = os.environ.get("VLLM_STEP5_DECODE_CAP_STEPS", "0") == "1"
+_STEPS_MAX = int(os.environ.get("VLLM_STEP5_DECODE_CAP_STEPS_MAX", "2000"))
+_STEPS_LOGGED = 0
+
+
+def _log_step(step, candidates, admitted, fenced, cap, used) -> None:
+    global _STEPS_LOGGED
+    if not _STEPS or _STEPS_LOGGED >= _STEPS_MAX:
+        return
+    _STEPS_LOGGED += 1
+    ids = " ".join(request.request_id[-6:] for request, _saved in fenced[:16])
+    logger.info(
+        "STEP5 cap step: step=%d cand=%d adm=%d fence=%d tokens=%d cap=%d "
+        "fenced=[%s]",
+        step,
+        candidates,
+        admitted,
+        len(fenced),
+        used,
+        cap,
+        ids,
+    )
+
 
 def _token_cap() -> int:
     try:
         return max(0, int(os.environ.get("VLLM_STEP5_DECODE_TOKEN_CAP", "16")))
+    except ValueError:
+        return 0
+
+
+def _token_quantum() -> int:
+    """EXPERIMENTAL(12-15): quantized admission, 0 = off (default).
+
+    With a cap >= 32 the plain budget lets a 5-request step (20 tokens) through;
+    the runner then replays the capture-32 graph even though bucket 16 is
+    cheaper per token.  ``VLLM_STEP5_DECODE_QUANTUM_TOKENS=16`` admits only the
+    largest FIFO prefix whose token total is a multiple of the quantum, so a
+    step either stays at bucket 16 (4x4) or fills a larger bucket exactly.
+    """
+    try:
+        return max(0, int(os.environ.get("VLLM_STEP5_DECODE_QUANTUM_TOKENS", "0")))
     except ValueError:
         return 0
 
@@ -167,32 +211,66 @@ def _apply_patch() -> None:
 
         budget = cap
         fenced: list[tuple[object, int]] = []
+        ordered = sorted(candidates, key=lambda item: (item[0], item[1]))
         # Admit the most overdue requests first (FIFO by eligibility age) so a
         # deferral cannot let a freshly eligible request jump the queue.
-        for _, _, request, num_new in sorted(
-            candidates, key=lambda item: (item[0], item[1])
-        ):
-            if num_new <= budget:
-                budget -= num_new
-                continue
-            if budget == cap:
-                # Never starve: always admit the first decode of the step.
-                budget -= num_new
-                continue
-            fenced.append((request, request.next_decode_eligible_step))
-            # `step` is current_step+1 at the eligibility check inside
-            # schedule(); step+1 makes the request ineligible for that check.
-            request.next_decode_eligible_step = step + 1
+        quantum = _token_quantum()
+        if quantum > 0:
+            # Quantized admission (EXPERIMENTAL, default off): admit the largest
+            # FIFO prefix whose token total is a multiple of ``quantum`` and fits
+            # the cap.  A 5-request step (20 tokens) then fences the 5th and
+            # stays on bucket 16 instead of replaying the capture-32 graph.
+            admit_k = 0
+            used = 0
+            greedy_k = 0
+            for _, _, _request, num_new in ordered:
+                if used + num_new > cap:
+                    if used == 0:
+                        # Never starve: always admit the first decode of the step.
+                        used += num_new
+                        greedy_k = 1
+                    break
+                used += num_new
+                greedy_k += 1
+                if used % quantum == 0:
+                    admit_k = greedy_k
+            if admit_k == 0:
+                # No aligned prefix (e.g. 3 x 4 = 12 tokens): keep the
+                # unquantized shape and admit everything that fits.
+                admit_k = greedy_k
+            for _, _, request, _num_new in ordered[admit_k:]:
+                fenced.append((request, request.next_decode_eligible_step))
+                # `step` is current_step+1 at the eligibility check inside
+                # schedule(); step+1 makes the request ineligible for that check.
+                request.next_decode_eligible_step = step + 1
+        else:
+            for _, _, request, num_new in ordered:
+                if num_new <= budget:
+                    budget -= num_new
+                    continue
+                if budget == cap:
+                    # Never starve: always admit the first decode of the step.
+                    budget -= num_new
+                    continue
+                fenced.append((request, request.next_decode_eligible_step))
+                # `step` is current_step+1 at the eligibility check inside
+                # schedule(); step+1 makes the request ineligible for that check.
+                request.next_decode_eligible_step = step + 1
+            used = cap - budget
 
         if not fenced:
-            _record_stats(self, len(candidates), len(candidates), budget)
+            _record_stats(self, len(candidates), len(candidates), cap - used)
+            _log_step(step, len(candidates), len(candidates), fenced, cap, used)
             return original_schedule(self, *args, **kwargs)
         try:
             return original_schedule(self, *args, **kwargs)
         finally:
             for request, saved in fenced:
                 request.next_decode_eligible_step = saved
-            _record_stats(self, len(candidates), len(candidates) - len(fenced), budget)
+            _record_stats(self, len(candidates), len(candidates) - len(fenced),
+                          cap - used)
+            _log_step(step, len(candidates), len(candidates) - len(fenced), fenced,
+                      cap, used)
 
     _capped_schedule._vllm_ascend_step5_decode_cap = True  # type: ignore[attr-defined]
     Scheduler.schedule = _capped_schedule
