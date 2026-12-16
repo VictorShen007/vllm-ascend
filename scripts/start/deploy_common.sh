@@ -43,7 +43,7 @@ step5_deploy_profile() {
             VLLM_STEP5_DECODE_TOKEN_CAP=64
             VLLM_STEP5_DECODE_QUANTUM_TOKENS=16
             STEP5_CAPTURE_SIZES=4,8,16,32,64)
-      ref="bs16/16K/1K：ITL 65.1ms / TPS 921.7（cap64+quantum16，§11）；并发档见 bench_concurrency_sweep.sh"
+      ref="bs16/16K/1K：ITL 63.6ms / TPS 913.4（12-16 封版：phase balance + skip prompt copy）；并发档见 bench_concurrency_sweep.sh"
       ;;
     pp2|pp2_lat)
       # TPS 优先档 = decode cap32：每 step 8 个请求在飞，TPS 513→~807；

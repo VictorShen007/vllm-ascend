@@ -24,7 +24,7 @@ step5_verify_profile() {
   local TP PP DP B EXPECT_KV PREFILL_GATE EXP_ITL EXP_TPS
   case "$profile" in
     pp4) TP=4;  PP=4; DP=1; B=16; EXPECT_KV=379663; PREFILL_GATE=15078
-         EXP_ITL=66.0; EXP_TPS=921.6 ;;
+         EXP_ITL=63.6; EXP_TPS=913.4 ;;
     pp2) TP=8;  PP=2; DP=1; B=16; EXPECT_KV=507271; PREFILL_GATE=10500
          EXP_ITL=74.9; EXP_TPS=807 ;;
     pp2_lat) TP=8; PP=2; DP=1; B=16; EXPECT_KV=507271; PREFILL_GATE=10500

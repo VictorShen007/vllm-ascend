@@ -54,7 +54,7 @@ decode = bs16 / in 16K / out 1K × 3 轮；prefill = bs16 / 16K / out 1 token。
 
 | profile | 拓扑 / decode cap | GMU | KV（tokens） | prefill | decode ITL p50 | decode TPS | coverage | accept mean_len |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
-| `pp4` | TP=4 PP=4， partition 26,24,23,19，MCB=6，**cap64+quantum16，MAXSEQS=64** | 0.92 | 379,663 | 15,427 | 66.0ms | 921.6 | 0.945 | 2.82 |
+| `pp4` | TP=4 PP=4， partition 26,24,23,19，MCB=6，**cap64+quantum16，MAXSEQS=64** | 0.92 | 379,663 | 15,417 | 63.6ms | 913.4 | 0.915 | 2.61 |
 | `pp2` | TP=8 PP=2，shm=0，**cap32**，capture 4,8,16,32,64 | 0.92 | 507,271 | 11,231 | **74.94ms** | **806.7** | **0.930** | 2.68 |
 | `pp2_lat` | 同上，cap16，capture 4,8,16,32,64 | 0.92 | 507,271 | 11,024 | 59.51ms | 495.5 | 0.466 | 2.68 |
 | `pp1` | TP=16 PP=1，partition 92，**cap64**，capture 含 64 | 0.92 | 296,683 | 6,565 | **78.78ms** | **792.2** | **0.930** | 2.84 |

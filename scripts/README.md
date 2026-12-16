@@ -142,13 +142,18 @@ STEP5_SWEEP_RESTART_EACH=0 bash scripts/benchmark/bench_concurrency_sweep.sh
 |---:|---|---:|---:|---:|
 | 4  | 16384/1024 | 52.38ms | 270.9 | 0.897 |
 | 8  | 16384/1024 | 63.70ms | 480.3 | 0.948 |
-| 16 | 16384/1024 | 65.92ms | 917.2 | 0.918 |
-| 32 | 16384/1024 | 111.80ms | 1061.5 | 0.937 |
-| 64 | 16384/1024 | 135.19ms | 1773.1 | 0.898 |
+| 16 | 16384/1024 | 65.92ms（修复后 63.58ms） | 917.2（913.4） | 0.918 |
+| 32 | 16384/1024 | **83.57ms**（基线 111.80） | **1436.3**（1061.5） | 0.920 |
+| 64 | 16384/1024 | **122.48ms**（基线 135.19） | **2030.4**（1773.1） | 0.910 |
 
-（2026-12-16 `fix_all16k_1216` 同一实例连续 3 轮实测，0 ERROR；
-`verify_pp4 fix64_1216` 同时 PASS：prefill 15,369.9 / decode 65.97ms / 913.2 TPS /
-cap_check 16/16 / long_smoke 12/16 bad=0。轮间/服务老化有 ±1.5ms 噪声。）
+（4/8/16 行=12-16 `fix_all16k_1216` 3 轮基线；32/64 行=12-16 最终封版 `fixprod_1216`
+干净实测（vllm `89fc615` + 本仓相位均衡，默认 PP4 开，`VLLM_STEP5_DECODE_PHASE_BALANCE=0` /
+`VLLM_STEP5_SKIP_PROMPT_COPY=0` 可回退）。该修复把 cc32 过 trim 到 8/8/8/8 相位
+（每步 32 token）并去掉 InputBatch 每步重拷 16K prompt（~0.48ms/req）；
+`verify_pp4 fixprod_1216` PASS：prefill 15,416.6 / decode 63.58ms / 913.4 TPS /
+cap_check 15/16 / long_smoke 12/16 bad=0。cc64 仍 >100ms（bucket64 compute 下界 ~95ms）。
+轮间/服务老化有 ±1.5ms 噪声。详见
+`benchmark_result_pd/concurrency_16k_fix_20261216/final_itl_fix_1216/`。）
 
 **16K×32/64 的 507018 已于 12-16 根因修复**（详见 §5）：`build()` 把总 token 数恰等于
 capture 桶的 eager 混合 batch（如 `[decode q=4, catch-up q=12] = 16`）误当 padded
@@ -181,7 +186,9 @@ uniform decode，导致 decode metadata 的 `cu_seqlens_q` 与 `counts` 不符�
 
 **默认开**：vllm `apply_step5_rms_norm` 融合、gluon import 探测、CSA flush 屏障、
 reject_sample OOB/MTP=1 修复、CSA prefill 两件（prefill 门禁的唯一来源）、rope 行分块、
-我们自己的 S1–S8 移植（默认值在代码里，起服脚本不需要额外 env）。
+我们自己的 S1–S8 移植（默认值在代码里，起服脚本不需要额外 env）；12-16 封版新增
+vllm `VLLM_STEP5_SKIP_PROMPT_COPY`（默认 1）与 PP4 `VLLM_STEP5_DECODE_PHASE_BALANCE`
+（默认 PP4 开，其余 PP 不变；env=0 回退）。
 
 **默认关（本栈实测负收益，代码保留）**：
 
