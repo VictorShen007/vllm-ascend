@@ -11,9 +11,12 @@
   回退开关 `VLLM_STEP5_TRITON_CAPTURE_PATCH=0`）。
 - 标准口径：**bs16 / input 16K / output 1K / MTP K=3 / FULL_DECODE_ONLY 图模式**；
   每轮之间必须重启服务（服务老化明显，单轮噪声 ±1.5 ms）。
-- **基线（2026-11-26，11-26 五项改动后）**：ITL p50 **69.6 ms**（4 轮中位
-  68.90/69.30/69.92/70.23）、prefill **15,195–15,210 TPS**（门禁 15,078）、
-  `cap_check --n 16` = **16/16**、KV 356,161。
+- **最终封版（2026-12-16，`fixprod_1216`）**：bs16/16K/1K ITL **63.6 ms** / TPS 913.4，
+  prefill **15,416.6 TPS**（门禁 15,078）；cc32 **83.57 ms / 1436.3 TPS**、
+  cc64 **122.48 ms / 2030.4 TPS**；`cap_check` 15/16、`long_smoke` 12/16 bad=0。
+  完整结果见 `benchmark_result_pd/concurrency_16k_fix_20261216/`。
+- 历史基线（2026-11-26，11-26 五项改动后）：ITL p50 69.6 ms（4 轮中位
+  68.90/69.30/69.92/70.23）、prefill 15,195–15,210 TPS、`cap_check --n 16` 16/16、KV 356,161。
 - 3.2.2 合入点（2026-11-23）：prefill 15,177、ITL 72/72/74/89、decode 860、
   accept 2.88、KV 360,157；3.6 对照 71/71/73/89、876 TPS、15,095 TPS。
 
@@ -42,10 +45,11 @@
 
 | 仓 | 分支 | 验证快照 |
 |---|---|---|
-| vllm-ascend | `liuyuqing/step5-decode-merge` | 本分支 head（PR #18） |
-| vllm | `liuyuqing/step5-decode-merge` | `3827661`（PP 分区文件通道 + summary-layout tile） |
+| vllm-ascend | `liuyuqing/step5-decode-merge` | 本分支 head（封版代码/结果 `d4624b1` 起，PR #18） |
+| vllm | `liuyuqing/step5-decode-merge` | `89fc615`（PP 分区文件通道 + summary-layout tile + skip prompt copy，PR #3） |
 
 只换其中一边会出现：vllm 侧缺 `STEP5_PP_PARTITION_FILE` ⇒ 分区文件被忽略、退回均分；
+vllm 侧缺 `89fc615` ⇒ 已 prefill 请求每步重拷 16K prompt，cc32/64 ITL 退回 ~112/135ms；
 vllm-ascend 侧缺 11-26 改动 ⇒ indexer prep / mask / pad 仍是旧路径，ITL 回到约 72.6 ms。
 
 本目录的 serve 脚本用 venv 里的 editable 安装（`pip install -e` 会生成
@@ -70,7 +74,7 @@ scripts/
     round_runner.sh            全量轮本体（被 clean_round 调用）
     bench_baseline_mtp3.sh     prefill + decode 全量（warmup + 3 轮 + accept 交叉校验）
     benchmark_decode_tps.sh    decode-only（A/B 用，~10 min）
-    bench_concurrency_sweep.sh ★ 并发扫描 4/8/16/32/64（默认矩阵 16K/8K/4K）
+    bench_concurrency_sweep.sh ★ 并发扫描 4/8/16/32/64（默认矩阵全 16K/1K）
     bench_prefill_gate.sh      纯 prefill 门禁（bs16/bs32）
     benchmark_prefill_tps.sh   上游 3.2.2 新增：prefill 批量扫描
     step5_benchmark_pd_tps.py  压测 harness（流式 + return_token_ids 精确计数）
@@ -126,7 +130,10 @@ python3 scripts/accuracy/compare_greedy_outputs.py /tmp/a.json /tmp/b.json
 ### 2.1 并发扫描（4/8/16/32/64，同一实例 + 同一个脚本，全部 16K/1K）
 
 启动：`deploy_pp4.sh` 默认就是并发档（**MAXSEQS=64 + cap64 + 16-token 准入量化**，
-bs16 与 cap16 同级：~66ms / ~920 TPS）。测试：
+12-16 封版默认带 **PP4 解码相位均衡**（vllm-ascend）与 **skip prompt copy**（vllm `89fc615`）；
+bs16 参考 ~63.6ms / ~913 TPS；`deploy_pp4.sh` 显式传入
+`VLLM_STEP5_DECODE_PHASE_BALANCE=1` / `VLLM_STEP5_SKIP_PROMPT_COPY=1`
+（对应 env `=0` 可回退；代码默认对 PP4/已 prefill re-add 也开）。测试：
 
 ```bash
 bash scripts/start/deploy_pp4.sh conc          # 16 卡同一实例，约 3–4 分钟

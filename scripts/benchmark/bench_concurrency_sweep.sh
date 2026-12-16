@@ -4,7 +4,9 @@
 # =============================================================================
 # 口径（2026-12-16 定版，吞吐/崩溃根因修复后）：
 #   * 启动：scripts/start/deploy_pp4.sh（同一个实例：MAXSEQS=64、
-#     VLLM_STEP5_DECODE_TOKEN_CAP=64、VLLM_STEP5_DECODE_QUANTUM_TOKENS=16）。
+#     VLLM_STEP5_DECODE_TOKEN_CAP=64、VLLM_STEP5_DECODE_QUANTUM_TOKENS=16、
+#     VLLM_STEP5_DECODE_PHASE_BALANCE=1、VLLM_STEP5_SKIP_PROMPT_COPY=1；
+#     12-16 封版默认修复均显式写入脚本，无需额外 env）。
 #   * 默认并发矩阵：cc 4/8/16/32/64 全部统一 16K 输入 / 1K 输出，
 #     纯 decode 口径（step5_benchmark_pd_tps.py，稳定窗口 TPS + ITL p50 + coverage）。
 #     实测 32×16K 稳态 KV 占用 41.8%、64×16K 83.8%，同一实例装得下。

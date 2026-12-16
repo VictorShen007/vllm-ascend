@@ -47,6 +47,11 @@
 | 64 | 135.19ms → **122.48ms**（−9.4%） | 1773.1 → **2030.4**（+14.5%） | 0.910 | 14,502.8 | 2.80 |
 
 - 基线 = `../sweep_all16k/`（12-16 `fix_all16k_1216` 3 轮，cap64+quantum16、无本修）。
+- 自带脚本默认路径复验（`deploy_pp4.sh` 无额外 env + `STEP5_SWEEP_RESTART_EACH=0
+  STEP5_SWEEP_ITERS=1 bash scripts/benchmark/bench_concurrency_sweep.sh 32,64`）：PASS，
+  cc32 **86.19ms / 1443.2 TPS / cov 0.949**，cc64 **125.44ms / 1985.0 TPS / cov 0.910**
+  （轮间噪声 ~2–3ms；`deploy_pp4.sh` 已显式传 `VLLM_STEP5_DECODE_PHASE_BALANCE=1` /
+  `VLLM_STEP5_SKIP_PROMPT_COPY=1`）。
 - 注：benchmark 的 ITL 是 chunk 间隔（MTP 下一个 chunk 平均 ~3.6–3.8 token）；
   折算每 token：cc32 ~22–23ms、cc64 ~32ms。
 - cc32 已 <100ms；cc64 仍 >100ms：bucket64 device compute 下界 ~95ms，需继续优化
@@ -55,8 +60,15 @@
 ## 复现
 
 ```bash
-bash scripts/start/deploy_pp4.sh final                # 默认即带两项修复
-STEP5_BENCH_ITERS=1 bash scripts/benchmark/benchmark_decode_tps.sh 32 16384 1024
-STEP5_BENCH_ITERS=1 bash scripts/benchmark/benchmark_decode_tps.sh 64 16384 1024
+# 起服（deploy_pp4.sh 显式传 VLLM_STEP5_DECODE_PHASE_BALANCE=1 /
+# VLLM_STEP5_SKIP_PROMPT_COPY=1；代码默认也开；=0 可回退）
+bash scripts/start/deploy_pp4.sh final
+STEP5_NUM_KV_CACHE=1300000 STEP5_BENCH_ITERS=1 \
+  bash scripts/benchmark/benchmark_decode_tps.sh 32 16384 1024
+STEP5_NUM_KV_CACHE=1300000 STEP5_BENCH_ITERS=1 \
+  bash scripts/benchmark/benchmark_decode_tps.sh 64 16384 1024
 bash scripts/verify/verify_pp4.sh final
+# 或用自带并发扫描脚本（默认 guard=1300000）：
+# STEP5_SWEEP_RESTART_EACH=0 STEP5_SWEEP_ITERS=1 \
+#   bash scripts/benchmark/bench_concurrency_sweep.sh 32,64
 ```

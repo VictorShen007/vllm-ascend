@@ -31,17 +31,20 @@ step5_deploy_profile() {
   local ref=""
   case "$profile" in
     pp4)
-      # 2026-12-15 并发统一档（4/8/16/32/64 同一实例）：
+      # 2026-12-16 封版并发档（4/8/16/32/64 同一实例，全 16K/1K）：
       #   MAXSEQS=64 让 64 客户端并发都能进调度器；
-      #   cap64 + quantum16 保证每步 decode 只出现 16/32/64-token 整步
-      #   （无 20-token 半截步），bs16 与 cap16 同级（65.1ms/921.7 vs 65.8/917.0）。
-      #   4/8/16 用 16K/1K；32/64 用 8K/4K（16K×32/64 已知 GBSA metadata AICPU
-      #   507018 崩服），矩阵与实测见 scripts/benchmark/bench_concurrency_sweep.sh。
+      #   cap64 + quantum16 + PP4 解码相位均衡（8/8/8/8 @ cc32，
+      #   16/16/16/16 @ cc64）+ vllm skip prompt copy（89fc615）。
+      #   两项修复的 env 在本 profile 显式传入（=0 可回退；代码默认也开）。
+      #   bs16 参考 63.6ms/913.4；cc32 83.6ms/1436.3；cc64 122.5ms/2030.4；
+      #   矩阵与实测见 bench_concurrency_sweep.sh 与 final_itl_fix_1216/。
       args=(TP=4 PP=4 STEP5_PP_PARTITION=26,24,23,19 GMU=0.92
             MAXSEQS=64
             VLLM_STEP5_MAX_CONCURRENT_BATCHES=6
             VLLM_STEP5_DECODE_TOKEN_CAP=64
             VLLM_STEP5_DECODE_QUANTUM_TOKENS=16
+            VLLM_STEP5_DECODE_PHASE_BALANCE=1
+            VLLM_STEP5_SKIP_PROMPT_COPY=1
             STEP5_CAPTURE_SIZES=4,8,16,32,64)
       ref="bs16/16K/1K：ITL 63.6ms / TPS 913.4（12-16 封版：phase balance + skip prompt copy）；并发档见 bench_concurrency_sweep.sh"
       ;;

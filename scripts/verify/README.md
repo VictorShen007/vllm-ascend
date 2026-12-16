@@ -1,10 +1,12 @@
 # Step5 四形态部署 / 验收脚本
 
-同一套代码（`vllm-ascend` @ `5cf6a2d` + 工作区 3 个未提交文件，`vllm` @ `3827661`），
-四种部署形态只靠启动参数区分。本目录提供四个薄封装，方便同事一键起服 + 一键验收。
+同一套代码（`vllm-ascend` @ `liuyuqing/step5-decode-merge`（封版代码/结果 `d4624b1` 起），
+`vllm` @ `89fc615`，工作区干净），四种部署形态只靠启动参数区分。
+本目录提供四个薄封装，方便同事一键起服 + 一键验收。
 
-> **不要 `git checkout` 工作区的 3 个未提交文件**（12-01 的 PP2 tombstone / PP≠4 MCB
-> 回退 / serve 的 DP + `STEP5_DEVICE_IDS`）。PP2/PP1/DP2 都依赖它们，DP2 没有就直接起不来。
+> 12-01 的 PP2 tombstone / PP≠4 MCB 回退 / serve 的 DP + `STEP5_DEVICE_IDS`
+> 以及 12-16 的 PP4 phase balance / skip prompt copy 均已提交进上述分支快照，
+> 直接按 §0.1 配对 checkout 即可，不要再用旧提交 + 工作区补丁的方式。
 
 ## 快速开始
 
@@ -46,7 +48,7 @@ DRY_RUN=1 bash scripts/start/deploy_dp2.sh
 验收产物在 `benchmark_result_pd/verify_<profile>_<tag>_<时间>/`，汇总在 `report.txt`。
 每个形态约 4–6 分钟（PP1/DP2 慢一些）。
 
-## 四形态定版配置与参考值（2026-12-15，PP4 并发统一档更新）
+## 四形态定版配置与参考值（2026-12-16 封版；PP4 并发档 + phase balance/skip prompt copy 默认开）
 
 统一口径：MAXLEN=131072、capture=4,8,16,32,64、MTP K=3、图模式；
 PP4 为并发档 **MAXSEQS=64 + cap64 + quantum16**，其余 profile MAXSEQS=32；
@@ -102,7 +104,7 @@ prefill 门禁：PP4=15,078（标准），PP2=10,500，PP1=6,370，DP2=9,000（D
   另外 PP1 服务运行 ~7 分钟后可能 AICPU 崩（12-01 §11.5 的已知不稳定），长测/正确性尽量
   放在刚起服的实例上；必要时先跑 `cap_check`/`long_smoke` 再跑 decode。
 - **DP2**：`--device-ids 0,1,2,3,8,9,10,11,4,5,6,7,12,13,14,15` 不能省（否则 EP/DP 跨两个
-  8 卡 HCCS 岛，ITL +14ms）。`--data-parallel-size` 依赖工作区未提交的 serve 脚本改动。
+  8 卡 HCCS 岛，ITL +14ms）。`--data-parallel-size` 依赖本分支已提交的 serve 脚本 DP/DEVICE_IDS 支持。
   验收时 KV 守卫用聚合值（`verify_common.sh` 已按日志多行求和）。
 - **PP2 cap32**：桶 32 图 12-03 已修复（router gate BLOCK_M 行覆盖），capture 用标准档
   `4,8,16,32,64` 即可；TPS ~807 / ITL ~74.9ms / coverage 0.930。低时延仍用 `pp2_lat`。
