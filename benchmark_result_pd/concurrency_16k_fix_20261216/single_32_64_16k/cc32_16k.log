@@ -1,0 +1,78 @@
+[decode-tps] target=http://127.0.0.1:8000 model=step5-preview-b batch=32 in=16384 out=1024 iters=1
+[decode-tps] kv_cache_tokens=650000 max_model_len=131072 mbt=16384 tp=4 pp=4 dp=1 spec_factor=2.87
+[decode-tps] result=/data/lyq_pypto/colleague_1112/vllm-ascend/benchmark_result_pd/fix_cc32_16k_cc32_in16384_out1024_20261216-023134.json
+vLLM Prefill/Decode TPS Benchmark
+Target service: 127.0.0.1:8000
+Model: step5-preview-b
+Batch sizes: [32]
+Input lengths: [16384]
+Output lengths: [1024]
+Iterations: 1
+Statistics iterations: last 1 of 1
+Max connections: 1024
+Request timeouts: total=900s, connect=30s, read=900s
+Failure cleanup: mode=off, timeout=300s, poll=5s
+Parallel config: TP=4, PP=4, EP=1, DP=1
+Request logprobs: None
+Return token IDs: False
+Set weight_version: None
+
+💡 Enhanced Streaming API mode:
+   - Uses explicit output_lens from the benchmark configuration
+   - Gets max_seq_len from server_info endpoint automatically
+   - Uses streaming API with precise timestamp analysis
+   - Simplified logging for cleaner output
+Forcing return_token_ids=true because TPS token counting requires token_ids in streaming chunks.
+Loaded transformer config from: /data/lyq_pypto/colleague_1112/vllm-ascend/scripts/start/hf-config/config.json
+GPU FLOPS: 350.0 TFLOPS per GPU
+Prefill GPU FLOPS: 5600.0 TFLOPS total, Decode GPU FLOPS: 5600.0 TFLOPS total
+Health check response: 200
+Successfully connected to service 127.0.0.1:8000
+Using streaming API with random prompts for each request
+Return token IDs: True
+KV cache capacity source: --num-kv-cache CLI override, DP size: 1, Total KV cache size: 650000
+KV cache capacity source: --num-kv-cache CLI override
+  === Diagnostics (batch_size=16, input_len=1024) ===
+  decode_tps_e2e_window=366.90 tok/s (window=0.2126s, tokens=78, coverage=0.542)
+  ITL: avg=69.56ms, p50=72.05ms, p90=89.70ms, p99=93.80ms, samples=32
+  Token count: total=160, decode_candidates=144
+  Response chunk tokens: avg=1.70, p50=1.00, p90=3.00, max=4
+  Decode window quality: valid=True, token_coverage=0.542, duration=0.2126s, issues=[]
+
+Progress: 1/1
+Test configuration: batch_size=32, input_len=16384, max_tokens=1024 (auto-calculated)
+  Iteration 1/1
+  === Diagnostics (batch_size=32, input_len=16384) ===
+  decode_tps_e2e_window=981.22 tok/s (window=29.5103s, tokens=28956, coverage=0.885)
+  ITL: avg=118.36ms, p50=107.55ms, p90=111.54ms, p99=118.77ms, samples=7951
+  Token count: total=32768, decode_candidates=32736
+  Response chunk tokens: avg=3.47, p50=4.00, p90=4.00, max=4
+  Decode window quality: valid=True, token_coverage=0.885, duration=29.5103s, issues=[]
+  Prefill TPS: 15949.35, Decode TPS E2E Window: 981.22
+  Accept: mean_len=2.48 (pos0=98.4%, pos1=75.5%, pos2=74.0%)
+  Results: Prefill TPS=15949.35, Decode TPS E2E Window=981.22
+  FLOPS: Prefill=35607.58 TFLOPS, Decode=2.47 TFLOPs
+  MFU: Prefill=19.34%, Decode=0.37%
+
+========================================================================================================================
+Benchmark Results
+========================================================================================================================
+Model: step5-preview-b
+System Config: TP=4, PP=4, EP=1, DP=1, Precision=bf16
+Memory: KV Cache=650000, GPU Util=90.0%
+GPU FLOPS: 350 TFLOPS/GPU, 5600 TFLOPS total
+Stage GPU FLOPS: Prefill=5600, Decode=5600
+
+Config                    Prefill                             Decode                             
+                          TPS      Lat(s)   FLOPS    MFU      TPS      Lat(s)   FLOPS    MFU     
+------------------------------------------------------------------------------------------------------------------------
+bs32_input16384_output1024 15949.3  32.8721  35607.58 19.34%   981.2    0.1184   2.47     0.37%   
+
+Results saved to: /data/lyq_pypto/colleague_1112/vllm-ascend/benchmark_result_pd/fix_cc32_16k_cc32_in16384_out1024_20261216-023134.json
+
+Benchmark completed!
+
+💡 Performance notes:
+   - output_lens were taken directly from the CLI/config
+   - max_seq_len retrieved from server configuration
+   - Simplified logging for better readability
