@@ -86,6 +86,24 @@ _ENABLED = (
     os.environ.get("VLLM_STEP5_PP_DEV_TOKENS", "0") == "1"
     or os.environ.get("VLLM_STEP5_PP_SHM", "1") == "1"
 )
+
+
+def _phase_balance_enabled(pp_size: int) -> bool:
+    """Spread first decodes across PP phase classes (2026-12-16).
+
+    Default: on for PP4 (the unified 4-64 concurrency stack; 32 concurrent
+    requests otherwise freeze into 16/8/4/4 phases -> mixed 64/32/16/16-token
+    steps per cycle).  Env ``VLLM_STEP5_DECODE_PHASE_BALANCE``: 1/0 overrides;
+    unset/auto keeps PP4 on and leaves PP2/PP1/DP2 untouched.
+    """
+    v = os.environ.get("VLLM_STEP5_DECODE_PHASE_BALANCE", "").strip().lower()
+    if v in ("0", "false", "off", "no"):
+        return False
+    if v in ("1", "true", "on", "yes"):
+        return True
+    return int(pp_size) == 4
+
+
 _APPLIED = False
 
 
@@ -185,7 +203,22 @@ def _apply() -> None:
                             sampled = model_runner_output.sampled_token_ids[idx]
                     if sampled:
                         request._step5_first_pending = False
-                        request.next_decode_eligible_step = 0
+                        pp = max(1, int(self.parallel_config.pipeline_parallel_size))
+                        if _phase_balance_enabled(pp):
+                            # Round-robin phase assignment across PP phase
+                            # classes (next_decode_eligible_step mod pp).  Every
+                            # request enters decode through this branch exactly
+                            # once, so assignments stay balanced (8/8/8/8 for
+                            # cc32) regardless of prefill-completion bursts.
+                            rr = int(getattr(self, "_step5_phase_rr", 0))
+                            best = rr % pp
+                            self._step5_phase_rr = rr + 1
+                            base = int(self.current_step) + 1
+                            target = base + ((best - base) % pp)
+                            request.next_decode_eligible_step = target
+                            request._step5_phase = best
+                        else:
+                            request.next_decode_eligible_step = 0
                     else:
                         request.next_decode_eligible_step = 1 << 60
                 fence = getattr(request, "_step5_dev_tok_fence", 0)

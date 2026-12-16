@@ -99,6 +99,16 @@ def _token_cap() -> int:
         return 0
 
 
+def _phase_balance_enabled(pp_size: int) -> bool:
+    """Same switch as patch_step5_pp_dev_tokens: default on for PP4 only."""
+    v = os.environ.get("VLLM_STEP5_DECODE_PHASE_BALANCE", "").strip().lower()
+    if v in ("0", "false", "off", "no"):
+        return False
+    if v in ("1", "true", "on", "yes"):
+        return True
+    return int(pp_size) == 4
+
+
 def _token_quantum() -> int:
     """EXPERIMENTAL(12-15): quantized admission, 0 = off (default).
 
@@ -188,6 +198,33 @@ def _apply_patch() -> None:
 
         # schedule() bumps current_step first; this is the step being built.
         step = self.current_step + 1
+        try:
+            pp = int(self.vllm_config.parallel_config.pipeline_parallel_size)
+        except Exception:
+            pp = 1
+        phase_balance = _phase_balance_enabled(pp)
+        # Keep each request's first decode on its phase-balanced residue
+        # (assigned by patch_step5_pp_dev_tokens).  A prefill-heavy step can
+        # exhaust the scheduler token budget and defer eligible first decodes;
+        # without re-anchoring they all land on the first free step afterwards
+        # and re-bunch into one phase.
+        if phase_balance and pp > 1:
+            for request in self.running:
+                phase = getattr(request, "_step5_phase", None)
+                if phase is None or int(phase) < 0:
+                    continue
+                if getattr(request, "_step5_first_pending", False):
+                    continue
+                if getattr(request, "is_prefill_chunk", False):
+                    continue
+                if request.num_computed_tokens > request.num_prompt_tokens:
+                    continue
+                if step % pp != int(phase) % pp:
+                    target = step + ((int(phase) - step) % pp)
+                    if target > step:
+                        request.next_decode_eligible_step = max(
+                            int(request.next_decode_eligible_step), target
+                        )
         candidates: list[tuple[int, int, object, int]] = []
         for index, request in enumerate(self.running):
             num_new = _decode_tokens_if_scheduled(self, request)
@@ -214,7 +251,12 @@ def _apply_patch() -> None:
         ordered = sorted(candidates, key=lambda item: (item[0], item[1]))
         # Admit the most overdue requests first (FIFO by eligibility age) so a
         # deferral cannot let a freshly eligible request jump the queue.
-        quantum = _token_quantum()
+        # With phase balancing on, keep plain greedy admission: quantized
+        # admission fences 5-7 request partial phases during the decode ramp
+        # and migrates requests across PP phases, defeating the balancing.
+        # Once phases are balanced (N/pp each) every step is already a
+        # quantum-aligned multiple anyway.
+        quantum = 0 if phase_balance else _token_quantum()
         if quantum > 0:
             # Quantized admission (EXPERIMENTAL, default off): admit the largest
             # FIFO prefix whose token total is a multiple of ``quantum`` and fits
