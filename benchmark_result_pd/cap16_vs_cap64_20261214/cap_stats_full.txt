@@ -1,0 +1,336 @@
+# 2026-12-14 cap16 vs cap64 A/B: startup checks + all decode-cap 100-step windows
+# extracted from the six clean serve logs. KV must be 380,808; already_bound must be 0.
+
+== serve_eagerA16_1214_0246.log
+KV: GPU KV cache size: 387,139 tokens
+already_bound_lines: 0
+startup_complete_lines: 1
+-- decode cap windows --
+STEP5 decode cap: steps=100 avg_candidates=2.39 avg_admitted=2.33 avg_tokens=9
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=3.83 avg_admitted=3.83 avg_tokens=15
+STEP5 decode cap: steps=100 avg_candidates=0.52 avg_admitted=0.52 avg_tokens=2
+STEP5 decode cap: steps=100 avg_candidates=0.25 avg_admitted=0.25 avg_tokens=1
+STEP5 decode cap: steps=100 avg_candidates=0.25 avg_admitted=0.25 avg_tokens=1
+STEP5 decode cap: steps=100 avg_candidates=0.25 avg_admitted=0.25 avg_tokens=1
+STEP5 decode cap: steps=100 avg_candidates=0.25 avg_admitted=0.25 avg_tokens=1
+STEP5 decode cap: steps=100 avg_candidates=0.25 avg_admitted=0.25 avg_tokens=1
+STEP5 decode cap: steps=100 avg_candidates=3.05 avg_admitted=3.03 avg_tokens=12
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=2.57 avg_admitted=2.57 avg_tokens=10
+STEP5 decode cap: steps=100 avg_candidates=0.36 avg_admitted=0.36 avg_tokens=1
+STEP5 decode cap: steps=100 avg_candidates=2.71 avg_admitted=2.69 avg_tokens=10
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=2.90 avg_admitted=2.90 avg_tokens=11
+STEP5 decode cap: steps=100 avg_candidates=0.30 avg_admitted=0.30 avg_tokens=1
+STEP5 decode cap: steps=100 avg_candidates=0.25 avg_admitted=0.25 avg_tokens=1
+
+== serve_eagerB64_1214_0233.log
+KV: GPU KV cache size: 387,139 tokens
+already_bound_lines: 0
+startup_complete_lines: 1
+-- decode cap windows --
+STEP5 decode cap: steps=100 avg_candidates=2.20 avg_admitted=2.20 avg_tokens=8
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=3.90 avg_admitted=3.90 avg_tokens=15
+STEP5 decode cap: steps=100 avg_candidates=0.51 avg_admitted=0.51 avg_tokens=2
+STEP5 decode cap: steps=100 avg_candidates=0.25 avg_admitted=0.25 avg_tokens=1
+STEP5 decode cap: steps=100 avg_candidates=0.25 avg_admitted=0.25 avg_tokens=1
+STEP5 decode cap: steps=100 avg_candidates=0.25 avg_admitted=0.25 avg_tokens=1
+STEP5 decode cap: steps=100 avg_candidates=0.25 avg_admitted=0.25 avg_tokens=1
+STEP5 decode cap: steps=100 avg_candidates=0.25 avg_admitted=0.25 avg_tokens=1
+STEP5 decode cap: steps=100 avg_candidates=2.01 avg_admitted=2.01 avg_tokens=8
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=3.54 avg_admitted=3.54 avg_tokens=14
+STEP5 decode cap: steps=100 avg_candidates=0.32 avg_admitted=0.32 avg_tokens=1
+STEP5 decode cap: steps=100 avg_candidates=0.25 avg_admitted=0.25 avg_tokens=1
+STEP5 decode cap: steps=100 avg_candidates=0.25 avg_admitted=0.25 avg_tokens=1
+STEP5 decode cap: steps=100 avg_candidates=0.25 avg_admitted=0.25 avg_tokens=1
+STEP5 decode cap: steps=100 avg_candidates=0.25 avg_admitted=0.25 avg_tokens=1
+STEP5 decode cap: steps=100 avg_candidates=3.10 avg_admitted=3.10 avg_tokens=12
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=2.58 avg_admitted=2.58 avg_tokens=10
+STEP5 decode cap: steps=100 avg_candidates=0.50 avg_admitted=0.50 avg_tokens=2
+STEP5 decode cap: steps=100 avg_candidates=0.50 avg_admitted=0.50 avg_tokens=2
+STEP5 decode cap: steps=100 avg_candidates=0.50 avg_admitted=0.50 avg_tokens=2
+STEP5 decode cap: steps=100 avg_candidates=0.50 avg_admitted=0.50 avg_tokens=2
+STEP5 decode cap: steps=100 avg_candidates=0.50 avg_admitted=0.50 avg_tokens=2
+STEP5 decode cap: steps=100 avg_candidates=0.31 avg_admitted=0.31 avg_tokens=1
+STEP5 decode cap: steps=100 avg_candidates=0.25 avg_admitted=0.25 avg_tokens=1
+
+== serve_verA16_1214_0202.log
+KV: GPU KV cache size: 380,808 tokens
+already_bound_lines: 0
+startup_complete_lines: 1
+-- decode cap windows --
+STEP5 decode cap: steps=100 avg_candidates=2.39 avg_admitted=2.30 avg_tokens=9
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=3.79 avg_admitted=3.79 avg_tokens=15
+STEP5 decode cap: steps=100 avg_candidates=0.28 avg_admitted=0.28 avg_tokens=1
+STEP5 decode cap: steps=100 avg_candidates=0.25 avg_admitted=0.25 avg_tokens=1
+STEP5 decode cap: steps=100 avg_candidates=0.25 avg_admitted=0.25 avg_tokens=1
+STEP5 decode cap: steps=100 avg_candidates=0.25 avg_admitted=0.25 avg_tokens=1
+STEP5 decode cap: steps=100 avg_candidates=0.25 avg_admitted=0.25 avg_tokens=1
+STEP5 decode cap: steps=100 avg_candidates=0.23 avg_admitted=0.23 avg_tokens=0
+STEP5 decode cap: steps=100 avg_candidates=3.64 avg_admitted=3.62 avg_tokens=14
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=2.13 avg_admitted=2.13 avg_tokens=8
+STEP5 decode cap: steps=100 avg_candidates=0.57 avg_admitted=0.57 avg_tokens=2
+STEP5 decode cap: steps=100 avg_candidates=0.50 avg_admitted=0.50 avg_tokens=2
+STEP5 decode cap: steps=100 avg_candidates=0.50 avg_admitted=0.50 avg_tokens=2
+STEP5 decode cap: steps=100 avg_candidates=0.50 avg_admitted=0.50 avg_tokens=2
+STEP5 decode cap: steps=100 avg_candidates=0.50 avg_admitted=0.50 avg_tokens=2
+STEP5 decode cap: steps=100 avg_candidates=0.50 avg_admitted=0.50 avg_tokens=2
+STEP5 decode cap: steps=100 avg_candidates=0.49 avg_admitted=0.49 avg_tokens=1
+STEP5 decode cap: steps=100 avg_candidates=4.02 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=1.50 avg_admitted=1.50 avg_tokens=6
+STEP5 decode cap: steps=100 avg_candidates=0.50 avg_admitted=0.50 avg_tokens=2
+STEP5 decode cap: steps=100 avg_candidates=0.50 avg_admitted=0.50 avg_tokens=2
+STEP5 decode cap: steps=100 avg_candidates=0.50 avg_admitted=0.50 avg_tokens=2
+STEP5 decode cap: steps=100 avg_candidates=0.50 avg_admitted=0.50 avg_tokens=2
+STEP5 decode cap: steps=100 avg_candidates=0.50 avg_admitted=0.50 avg_tokens=2
+STEP5 decode cap: steps=100 avg_candidates=0.36 avg_admitted=0.36 avg_tokens=1
+STEP5 decode cap: steps=100 avg_candidates=0.25 avg_admitted=0.25 avg_tokens=1
+
+== serve_verA16b_1214_0218.log
+KV: GPU KV cache size: 380,808 tokens
+already_bound_lines: 0
+startup_complete_lines: 1
+-- decode cap windows --
+STEP5 decode cap: steps=100 avg_candidates=2.47 avg_admitted=2.41 avg_tokens=9
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=3.71 avg_admitted=3.71 avg_tokens=14
+STEP5 decode cap: steps=100 avg_candidates=0.25 avg_admitted=0.25 avg_tokens=1
+STEP5 decode cap: steps=100 avg_candidates=0.25 avg_admitted=0.25 avg_tokens=1
+STEP5 decode cap: steps=100 avg_candidates=0.25 avg_admitted=0.25 avg_tokens=1
+STEP5 decode cap: steps=100 avg_candidates=0.25 avg_admitted=0.25 avg_tokens=1
+STEP5 decode cap: steps=100 avg_candidates=0.25 avg_admitted=0.25 avg_tokens=1
+STEP5 decode cap: steps=100 avg_candidates=0.25 avg_admitted=0.25 avg_tokens=1
+STEP5 decode cap: steps=100 avg_candidates=3.19 avg_admitted=3.17 avg_tokens=12
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=2.50 avg_admitted=2.50 avg_tokens=10
+STEP5 decode cap: steps=100 avg_candidates=0.75 avg_admitted=0.75 avg_tokens=3
+STEP5 decode cap: steps=100 avg_candidates=0.75 avg_admitted=0.75 avg_tokens=3
+STEP5 decode cap: steps=100 avg_candidates=0.75 avg_admitted=0.75 avg_tokens=3
+STEP5 decode cap: steps=100 avg_candidates=0.75 avg_admitted=0.75 avg_tokens=3
+STEP5 decode cap: steps=100 avg_candidates=0.75 avg_admitted=0.75 avg_tokens=3
+STEP5 decode cap: steps=100 avg_candidates=0.56 avg_admitted=0.56 avg_tokens=2
+STEP5 decode cap: steps=100 avg_candidates=3.95 avg_admitted=3.93 avg_tokens=15
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=1.51 avg_admitted=1.51 avg_tokens=6
+STEP5 decode cap: steps=100 avg_candidates=0.25 avg_admitted=0.25 avg_tokens=1
+STEP5 decode cap: steps=100 avg_candidates=0.25 avg_admitted=0.25 avg_tokens=1
+STEP5 decode cap: steps=100 avg_candidates=0.25 avg_admitted=0.25 avg_tokens=1
+STEP5 decode cap: steps=100 avg_candidates=0.25 avg_admitted=0.25 avg_tokens=1
+STEP5 decode cap: steps=100 avg_candidates=0.25 avg_admitted=0.25 avg_tokens=1
+
+== serve_verB64_1214_0209.log
+KV: GPU KV cache size: 380,808 tokens
+already_bound_lines: 0
+startup_complete_lines: 1
+-- decode cap windows --
+STEP5 decode cap: steps=100 avg_candidates=2.50 avg_admitted=2.50 avg_tokens=10
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=3.58 avg_admitted=3.58 avg_tokens=14
+STEP5 decode cap: steps=100 avg_candidates=0.25 avg_admitted=0.25 avg_tokens=1
+STEP5 decode cap: steps=100 avg_candidates=0.25 avg_admitted=0.25 avg_tokens=1
+STEP5 decode cap: steps=100 avg_candidates=0.25 avg_admitted=0.25 avg_tokens=1
+STEP5 decode cap: steps=100 avg_candidates=0.25 avg_admitted=0.25 avg_tokens=1
+STEP5 decode cap: steps=100 avg_candidates=0.25 avg_admitted=0.25 avg_tokens=1
+STEP5 decode cap: steps=100 avg_candidates=0.23 avg_admitted=0.23 avg_tokens=0
+STEP5 decode cap: steps=100 avg_candidates=3.62 avg_admitted=3.62 avg_tokens=14
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=1.96 avg_admitted=1.96 avg_tokens=7
+STEP5 decode cap: steps=100 avg_candidates=0.50 avg_admitted=0.50 avg_tokens=2
+STEP5 decode cap: steps=100 avg_candidates=0.50 avg_admitted=0.50 avg_tokens=2
+STEP5 decode cap: steps=100 avg_candidates=0.47 avg_admitted=0.47 avg_tokens=1
+STEP5 decode cap: steps=100 avg_candidates=0.25 avg_admitted=0.25 avg_tokens=1
+STEP5 decode cap: steps=100 avg_candidates=0.25 avg_admitted=0.25 avg_tokens=1
+STEP5 decode cap: steps=100 avg_candidates=1.59 avg_admitted=1.59 avg_tokens=6
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=3.90 avg_admitted=3.90 avg_tokens=15
+STEP5 decode cap: steps=100 avg_candidates=0.93 avg_admitted=0.93 avg_tokens=3
+STEP5 decode cap: steps=100 avg_candidates=0.75 avg_admitted=0.75 avg_tokens=3
+STEP5 decode cap: steps=100 avg_candidates=0.75 avg_admitted=0.75 avg_tokens=3
+STEP5 decode cap: steps=100 avg_candidates=0.75 avg_admitted=0.75 avg_tokens=3
+STEP5 decode cap: steps=100 avg_candidates=0.75 avg_admitted=0.75 avg_tokens=3
+STEP5 decode cap: steps=100 avg_candidates=0.67 avg_admitted=0.67 avg_tokens=2
+STEP5 decode cap: steps=100 avg_candidates=0.32 avg_admitted=0.32 avg_tokens=1
+
+== serve_verB64b_1214_0225.log
+KV: GPU KV cache size: 380,808 tokens
+already_bound_lines: 0
+startup_complete_lines: 1
+-- decode cap windows --
+STEP5 decode cap: steps=100 avg_candidates=2.54 avg_admitted=2.54 avg_tokens=10
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=3.57 avg_admitted=3.57 avg_tokens=14
+STEP5 decode cap: steps=100 avg_candidates=0.50 avg_admitted=0.50 avg_tokens=2
+STEP5 decode cap: steps=100 avg_candidates=0.50 avg_admitted=0.50 avg_tokens=2
+STEP5 decode cap: steps=100 avg_candidates=0.50 avg_admitted=0.50 avg_tokens=2
+STEP5 decode cap: steps=100 avg_candidates=0.50 avg_admitted=0.50 avg_tokens=2
+STEP5 decode cap: steps=100 avg_candidates=0.50 avg_admitted=0.50 avg_tokens=2
+STEP5 decode cap: steps=100 avg_candidates=0.50 avg_admitted=0.50 avg_tokens=2
+STEP5 decode cap: steps=100 avg_candidates=2.11 avg_admitted=2.11 avg_tokens=8
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=3.38 avg_admitted=3.38 avg_tokens=13
+STEP5 decode cap: steps=100 avg_candidates=0.50 avg_admitted=0.50 avg_tokens=2
+STEP5 decode cap: steps=100 avg_candidates=0.50 avg_admitted=0.50 avg_tokens=2
+STEP5 decode cap: steps=100 avg_candidates=0.50 avg_admitted=0.50 avg_tokens=2
+STEP5 decode cap: steps=100 avg_candidates=0.50 avg_admitted=0.50 avg_tokens=2
+STEP5 decode cap: steps=100 avg_candidates=0.50 avg_admitted=0.50 avg_tokens=2
+STEP5 decode cap: steps=100 avg_candidates=0.46 avg_admitted=0.46 avg_tokens=1
+STEP5 decode cap: steps=100 avg_candidates=2.81 avg_admitted=2.81 avg_tokens=11
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=4.00 avg_admitted=4.00 avg_tokens=16
+STEP5 decode cap: steps=100 avg_candidates=2.91 avg_admitted=2.91 avg_tokens=11
+STEP5 decode cap: steps=100 avg_candidates=0.82 avg_admitted=0.82 avg_tokens=3
+STEP5 decode cap: steps=100 avg_candidates=0.75 avg_admitted=0.75 avg_tokens=3
+STEP5 decode cap: steps=100 avg_candidates=0.73 avg_admitted=0.73 avg_tokens=2
+STEP5 decode cap: steps=100 avg_candidates=0.50 avg_admitted=0.50 avg_tokens=2
+STEP5 decode cap: steps=100 avg_candidates=0.50 avg_admitted=0.50 avg_tokens=2
+STEP5 decode cap: steps=100 avg_candidates=0.35 avg_admitted=0.35 avg_tokens=1

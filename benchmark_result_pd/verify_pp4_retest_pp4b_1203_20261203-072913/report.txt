@@ -1,0 +1,24 @@
+=== Step5 verify: profile=pp4 tag=retest_pp4b_1203 ===
+    TP=4 PP=4 DP=1  load=bs16/in16K/out1K  maxlen=131072  port=8000
+    outdir=/data/lyq_pypto/colleague_1112/vllm-ascend/benchmark_result_pd/verify_pp4_retest_pp4b_1203_20261203-072913
+[ok] health=200
+[ok] service fingerprint = TP=4 PP=4 DP=1
+[ok] KV=380808 tokens（参考 380808；DP2 为各副本之和）
+[step] prefill gate bs16/16K/out1 ...
+[ok] prefill TPS=15242.93（门禁 15078）
+[step] decode 16×16K/1K × 3 轮 ...
+[ok] decode ITL p50=65.71ms  TPS=922.86  complete=16/16  coverage=0.953（参考 65.9ms / 908）
+[ok] accept mean_len=2.75 (pos0=98.9%, pos1=89.9%, pos2=86.6%)（mean_len/K = 91.7%，K=3）
+[step] cap_check（首都问答短答）n=16 ...
+[ok] cap_check（首都问答）15/16（基线 15-16/16）
+[step] long_smoke n=16 tokens>=2048 ...
+[ok] long_smoke stopped=12/16 bad=0（基线 12/16；rc=0）
+
+=== summary: profile=pp4 tag=retest_pp4b_1203 ===
+  KV        380808 (ref 380808)
+  prefill   15242.93 TPS (gate 15078)
+  decode    ITL 65.71ms / TPS 922.86 / coverage 0.953 (ref 65.9ms / 908)
+  accept    mean_len=2.75 (pos0=98.9%, pos1=89.9%, pos2=86.6%) (mean_len/K=91.7%)
+  cap_check(首都问答) 15/16
+  long_smoke stopped=12/16 bad=0
+VERDICT=PASS  report=/data/lyq_pypto/colleague_1112/vllm-ascend/benchmark_result_pd/verify_pp4_retest_pp4b_1203_20261203-072913/report.txt

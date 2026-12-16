@@ -1,0 +1,6 @@
+# VLLM_STEP5_GBSA_VALIDATE=1 capture (before fix) — failing build in cc8 x 16K repro
+# /tmp/gbsa_validate_<pid>.log line (all 16 workers identical on that step):
+1797386129.172 pid=1885577 path=decode G=1 tokens=8 batch=2 q=[4, 12] kv=[16384,16388] pos=[16380,16387] max_q_arg=4 graph_shape=True issues=['sumq=16!=tokens=8', 'maxq=12>max_query_len=4']
+# After fix: same mixed step now splits into two valid metadata calls (issues=OK):
+1797386594.778 pid=1903573 path=prefill G=1 tokens=12 batch=1 q=[12] kv=[16384,16384] pos=[16372,16383] max_q_arg=12 graph_shape=True issues=OK
+1797386594.779 pid=1903573 path=decode G=1 tokens=4 batch=1 q=[4] kv=[16389,16389] pos=[16385,16388] max_q_arg=4 graph_shape=True issues=OK

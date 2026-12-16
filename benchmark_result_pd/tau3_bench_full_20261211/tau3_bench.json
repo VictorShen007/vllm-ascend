@@ -1,0 +1,1037 @@
+{
+    "schema_version": 2,
+    "name": "step5-preview-b@tau3_bench",
+    "dataset_name": "tau3_bench",
+    "dataset_pretty_name": "τ³-bench",
+    "dataset_description": "\n## Overview\n\nτ³-bench (Tau Cubed Bench) is the v1.0.0 release of the tau-bench family. It extends τ²-bench with a knowledge-retrieval domain, voice/audio-native evaluation, and 75+ task fixes across the existing domains.\n\n## Task Description\n\n- **Task Type**: Conversational Agent Evaluation with optional knowledge retrieval\n- **Input**: User scenarios with complex goals and multi-step requirements\n- **Output**: Agent actions via API tool calls following policy guidelines\n- **Domains**: Airline, Retail, Telecom, Banking Knowledge\n\n## Key Features\n\n- New `banking_knowledge` domain with 97 tasks and 698 policy/procedure documents (RAG)\n- 75+ task quality fixes across airline / retail / banking domains\n- Pluggable retrieval pipeline: BM25, dense embeddings (OpenAI / Qwen), grep, sandbox shell, rerankers\n- LLM-simulated user interactions, multi-turn dialogue with tool calling\n\n## Evaluation Notes\n\n- **Python**: requires 3.12-3.13\n- **Installation Required**: `pip install 'tau2[knowledge] @ git+https://github.com/sierra-research/tau2-bench@v1.0.0'`\n- **Cannot coexist with `tau2_bench`** in the same environment (same PyPI package name `tau2`, different versions). Pick one.\n- **User Model Configuration**: Requires setting up a user simulation model\n- **Retrieval config (banking_knowledge only)**: defaults to `bm25` (offline). Switch via `extra_params.retrieval_config`. Other configs may need extra deps:\n  - `bm25` → ships with `[knowledge]` extra (no API key)\n  - `openai_embeddings*` → set `OPENAI_API_KEY`\n  - `qwen_embeddings*` → set `OPENROUTER_API_KEY`\n  - `*_reranker` → also needs `OPENAI_API_KEY`\n  - `terminal_use` / `alltools*` → require Anthropic `sandbox-runtime` (npm) + ripgrep / bwrap / socat (see tau2 README)\n- Primary metric: **Accuracy** based on task completion reward\n- Uses **pass^k** aggregation (`mean_and_pass_hat_k`) for robustness evaluation: the probability that *all* `k` attempts of a task succeed, as defined by the τ-bench paper. This is stricter than `pass@k`, which only requires at least one of `k` attempts to succeed. Set `repeats=k` to enable it.\n- [Usage Example](https://evalscope.readthedocs.io/en/latest/third_party/tau3_bench.html)\n",
+    "model_name": "step5-preview-b",
+    "metrics": [
+        {
+            "identity": {
+                "name": "accuracy",
+                "aggregation": "mean",
+                "dimensions": {}
+            },
+            "legacy_name": null,
+            "num": 3000,
+            "num_correct": 2144,
+            "score": 0.7147,
+            "macro_score": 0.7147,
+            "categories": [
+                {
+                    "name": [
+                        "default"
+                    ],
+                    "num": 3000,
+                    "num_correct": 2144,
+                    "score": 0.7147,
+                    "macro_score": 0.7076,
+                    "subsets": [
+                        {
+                            "name": "airline",
+                            "score": 0.7975,
+                            "num": 400,
+                            "num_correct": 319,
+                            "metadata": null,
+                            "is_aggregate": false
+                        },
+                        {
+                            "name": "retail",
+                            "score": 0.8487,
+                            "num": 912,
+                            "num_correct": 774,
+                            "metadata": null,
+                            "is_aggregate": false
+                        },
+                        {
+                            "name": "telecom",
+                            "score": 0.9715,
+                            "num": 912,
+                            "num_correct": 886,
+                            "metadata": null,
+                            "is_aggregate": false
+                        },
+                        {
+                            "name": "banking_knowledge",
+                            "score": 0.2126,
+                            "num": 776,
+                            "num_correct": 165,
+                            "metadata": null,
+                            "is_aggregate": false
+                        }
+                    ]
+                }
+            ],
+            "semantics": {
+                "semantic_id": "quality.accuracy.ratio",
+                "metric_name": "Accuracy",
+                "display_name": null,
+                "kind": "quality",
+                "direction": "higher_is_better",
+                "raw_unit": null,
+                "value_range": {
+                    "min": 0.0,
+                    "max": 1.0
+                },
+                "display_kind": "percent",
+                "display_multiplier": 100.0,
+                "display_unit": "%",
+                "display_precision": 1
+            }
+        },
+        {
+            "identity": {
+                "name": "accuracy",
+                "aggregation": "pass_hat_k",
+                "dimensions": {
+                    "k": 1
+                }
+            },
+            "legacy_name": null,
+            "num": 375,
+            "num_correct": null,
+            "score": 0.7147,
+            "macro_score": 0.7147,
+            "categories": [
+                {
+                    "name": [
+                        "default"
+                    ],
+                    "num": 375,
+                    "num_correct": null,
+                    "score": 0.7147,
+                    "macro_score": 0.7076,
+                    "subsets": [
+                        {
+                            "name": "airline",
+                            "score": 0.7975,
+                            "num": 50,
+                            "num_correct": null,
+                            "metadata": {
+                                "eligible": 50,
+                                "total": 50,
+                                "coverage": 1.0,
+                                "excluded": 0
+                            },
+                            "is_aggregate": false
+                        },
+                        {
+                            "name": "retail",
+                            "score": 0.8487,
+                            "num": 114,
+                            "num_correct": null,
+                            "metadata": {
+                                "eligible": 114,
+                                "total": 114,
+                                "coverage": 1.0,
+                                "excluded": 0
+                            },
+                            "is_aggregate": false
+                        },
+                        {
+                            "name": "telecom",
+                            "score": 0.9715,
+                            "num": 114,
+                            "num_correct": null,
+                            "metadata": {
+                                "eligible": 114,
+                                "total": 114,
+                                "coverage": 1.0,
+                                "excluded": 0
+                            },
+                            "is_aggregate": false
+                        },
+                        {
+                            "name": "banking_knowledge",
+                            "score": 0.2126,
+                            "num": 97,
+                            "num_correct": null,
+                            "metadata": {
+                                "eligible": 97,
+                                "total": 97,
+                                "coverage": 1.0,
+                                "excluded": 0
+                            },
+                            "is_aggregate": false
+                        }
+                    ]
+                }
+            ],
+            "semantics": {
+                "semantic_id": "quality.pass_at_k.ratio",
+                "metric_name": "Pass^k",
+                "display_name": null,
+                "kind": "quality",
+                "direction": "higher_is_better",
+                "raw_unit": null,
+                "value_range": {
+                    "min": 0.0,
+                    "max": 1.0
+                },
+                "display_kind": "percent",
+                "display_multiplier": 100.0,
+                "display_unit": "%",
+                "display_precision": 1
+            }
+        },
+        {
+            "identity": {
+                "name": "accuracy",
+                "aggregation": "pass_hat_k",
+                "dimensions": {
+                    "k": 2
+                }
+            },
+            "legacy_name": null,
+            "num": 375,
+            "num_correct": null,
+            "score": 0.6492,
+            "macro_score": 0.6492,
+            "categories": [
+                {
+                    "name": [
+                        "default"
+                    ],
+                    "num": 375,
+                    "num_correct": null,
+                    "score": 0.6492,
+                    "macro_score": 0.6401,
+                    "subsets": [
+                        {
+                            "name": "airline",
+                            "score": 0.72,
+                            "num": 50,
+                            "num_correct": null,
+                            "metadata": {
+                                "eligible": 50,
+                                "total": 50,
+                                "coverage": 1.0,
+                                "excluded": 0
+                            },
+                            "is_aggregate": false
+                        },
+                        {
+                            "name": "retail",
+                            "score": 0.7553,
+                            "num": 114,
+                            "num_correct": null,
+                            "metadata": {
+                                "eligible": 114,
+                                "total": 114,
+                                "coverage": 1.0,
+                                "excluded": 0
+                            },
+                            "is_aggregate": false
+                        },
+                        {
+                            "name": "telecom",
+                            "score": 0.9483,
+                            "num": 114,
+                            "num_correct": null,
+                            "metadata": {
+                                "eligible": 114,
+                                "total": 114,
+                                "coverage": 1.0,
+                                "excluded": 0
+                            },
+                            "is_aggregate": false
+                        },
+                        {
+                            "name": "banking_knowledge",
+                            "score": 0.1366,
+                            "num": 97,
+                            "num_correct": null,
+                            "metadata": {
+                                "eligible": 97,
+                                "total": 97,
+                                "coverage": 1.0,
+                                "excluded": 0
+                            },
+                            "is_aggregate": false
+                        }
+                    ]
+                }
+            ],
+            "semantics": {
+                "semantic_id": "quality.pass_at_k.ratio",
+                "metric_name": "Pass^k",
+                "display_name": null,
+                "kind": "quality",
+                "direction": "higher_is_better",
+                "raw_unit": null,
+                "value_range": {
+                    "min": 0.0,
+                    "max": 1.0
+                },
+                "display_kind": "percent",
+                "display_multiplier": 100.0,
+                "display_unit": "%",
+                "display_precision": 1
+            }
+        },
+        {
+            "identity": {
+                "name": "accuracy",
+                "aggregation": "pass_hat_k",
+                "dimensions": {
+                    "k": 3
+                }
+            },
+            "legacy_name": null,
+            "num": 375,
+            "num_correct": null,
+            "score": 0.6081,
+            "macro_score": 0.6081,
+            "categories": [
+                {
+                    "name": [
+                        "default"
+                    ],
+                    "num": 375,
+                    "num_correct": null,
+                    "score": 0.6081,
+                    "macro_score": 0.5983,
+                    "subsets": [
+                        {
+                            "name": "airline",
+                            "score": 0.6721,
+                            "num": 50,
+                            "num_correct": null,
+                            "metadata": {
+                                "eligible": 50,
+                                "total": 50,
+                                "coverage": 1.0,
+                                "excluded": 0
+                            },
+                            "is_aggregate": false
+                        },
+                        {
+                            "name": "retail",
+                            "score": 0.6888,
+                            "num": 114,
+                            "num_correct": null,
+                            "metadata": {
+                                "eligible": 114,
+                                "total": 114,
+                                "coverage": 1.0,
+                                "excluded": 0
+                            },
+                            "is_aggregate": false
+                        },
+                        {
+                            "name": "telecom",
+                            "score": 0.9287,
+                            "num": 114,
+                            "num_correct": null,
+                            "metadata": {
+                                "eligible": 114,
+                                "total": 114,
+                                "coverage": 1.0,
+                                "excluded": 0
+                            },
+                            "is_aggregate": false
+                        },
+                        {
+                            "name": "banking_knowledge",
+                            "score": 0.1035,
+                            "num": 97,
+                            "num_correct": null,
+                            "metadata": {
+                                "eligible": 97,
+                                "total": 97,
+                                "coverage": 1.0,
+                                "excluded": 0
+                            },
+                            "is_aggregate": false
+                        }
+                    ]
+                }
+            ],
+            "semantics": {
+                "semantic_id": "quality.pass_at_k.ratio",
+                "metric_name": "Pass^k",
+                "display_name": null,
+                "kind": "quality",
+                "direction": "higher_is_better",
+                "raw_unit": null,
+                "value_range": {
+                    "min": 0.0,
+                    "max": 1.0
+                },
+                "display_kind": "percent",
+                "display_multiplier": 100.0,
+                "display_unit": "%",
+                "display_precision": 1
+            }
+        },
+        {
+            "identity": {
+                "name": "accuracy",
+                "aggregation": "pass_hat_k",
+                "dimensions": {
+                    "k": 4
+                }
+            },
+            "legacy_name": null,
+            "num": 375,
+            "num_correct": null,
+            "score": 0.5779,
+            "macro_score": 0.5779,
+            "categories": [
+                {
+                    "name": [
+                        "default"
+                    ],
+                    "num": 375,
+                    "num_correct": null,
+                    "score": 0.5779,
+                    "macro_score": 0.5677,
+                    "subsets": [
+                        {
+                            "name": "airline",
+                            "score": 0.6363,
+                            "num": 50,
+                            "num_correct": null,
+                            "metadata": {
+                                "eligible": 50,
+                                "total": 50,
+                                "coverage": 1.0,
+                                "excluded": 0
+                            },
+                            "is_aggregate": false
+                        },
+                        {
+                            "name": "retail",
+                            "score": 0.6376,
+                            "num": 114,
+                            "num_correct": null,
+                            "metadata": {
+                                "eligible": 114,
+                                "total": 114,
+                                "coverage": 1.0,
+                                "excluded": 0
+                            },
+                            "is_aggregate": false
+                        },
+                        {
+                            "name": "telecom",
+                            "score": 0.9117,
+                            "num": 114,
+                            "num_correct": null,
+                            "metadata": {
+                                "eligible": 114,
+                                "total": 114,
+                                "coverage": 1.0,
+                                "excluded": 0
+                            },
+                            "is_aggregate": false
+                        },
+                        {
+                            "name": "banking_knowledge",
+                            "score": 0.0854,
+                            "num": 97,
+                            "num_correct": null,
+                            "metadata": {
+                                "eligible": 97,
+                                "total": 97,
+                                "coverage": 1.0,
+                                "excluded": 0
+                            },
+                            "is_aggregate": false
+                        }
+                    ]
+                }
+            ],
+            "semantics": {
+                "semantic_id": "quality.pass_at_k.ratio",
+                "metric_name": "Pass^k",
+                "display_name": null,
+                "kind": "quality",
+                "direction": "higher_is_better",
+                "raw_unit": null,
+                "value_range": {
+                    "min": 0.0,
+                    "max": 1.0
+                },
+                "display_kind": "percent",
+                "display_multiplier": 100.0,
+                "display_unit": "%",
+                "display_precision": 1
+            }
+        },
+        {
+            "identity": {
+                "name": "accuracy",
+                "aggregation": "pass_hat_k",
+                "dimensions": {
+                    "k": 5
+                }
+            },
+            "legacy_name": null,
+            "num": 375,
+            "num_correct": null,
+            "score": 0.5537,
+            "macro_score": 0.5537,
+            "categories": [
+                {
+                    "name": [
+                        "default"
+                    ],
+                    "num": 375,
+                    "num_correct": null,
+                    "score": 0.5537,
+                    "macro_score": 0.5433,
+                    "subsets": [
+                        {
+                            "name": "airline",
+                            "score": 0.6071,
+                            "num": 50,
+                            "num_correct": null,
+                            "metadata": {
+                                "eligible": 50,
+                                "total": 50,
+                                "coverage": 1.0,
+                                "excluded": 0
+                            },
+                            "is_aggregate": false
+                        },
+                        {
+                            "name": "retail",
+                            "score": 0.5959,
+                            "num": 114,
+                            "num_correct": null,
+                            "metadata": {
+                                "eligible": 114,
+                                "total": 114,
+                                "coverage": 1.0,
+                                "excluded": 0
+                            },
+                            "is_aggregate": false
+                        },
+                        {
+                            "name": "telecom",
+                            "score": 0.8965,
+                            "num": 114,
+                            "num_correct": null,
+                            "metadata": {
+                                "eligible": 114,
+                                "total": 114,
+                                "coverage": 1.0,
+                                "excluded": 0
+                            },
+                            "is_aggregate": false
+                        },
+                        {
+                            "name": "banking_knowledge",
+                            "score": 0.0738,
+                            "num": 97,
+                            "num_correct": null,
+                            "metadata": {
+                                "eligible": 97,
+                                "total": 97,
+                                "coverage": 1.0,
+                                "excluded": 0
+                            },
+                            "is_aggregate": false
+                        }
+                    ]
+                }
+            ],
+            "semantics": {
+                "semantic_id": "quality.pass_at_k.ratio",
+                "metric_name": "Pass^k",
+                "display_name": null,
+                "kind": "quality",
+                "direction": "higher_is_better",
+                "raw_unit": null,
+                "value_range": {
+                    "min": 0.0,
+                    "max": 1.0
+                },
+                "display_kind": "percent",
+                "display_multiplier": 100.0,
+                "display_unit": "%",
+                "display_precision": 1
+            }
+        },
+        {
+            "identity": {
+                "name": "accuracy",
+                "aggregation": "pass_hat_k",
+                "dimensions": {
+                    "k": 6
+                }
+            },
+            "legacy_name": null,
+            "num": 375,
+            "num_correct": null,
+            "score": 0.5332,
+            "macro_score": 0.5332,
+            "categories": [
+                {
+                    "name": [
+                        "default"
+                    ],
+                    "num": 375,
+                    "num_correct": null,
+                    "score": 0.5332,
+                    "macro_score": 0.5226,
+                    "subsets": [
+                        {
+                            "name": "airline",
+                            "score": 0.5821,
+                            "num": 50,
+                            "num_correct": null,
+                            "metadata": {
+                                "eligible": 50,
+                                "total": 50,
+                                "coverage": 1.0,
+                                "excluded": 0
+                            },
+                            "is_aggregate": false
+                        },
+                        {
+                            "name": "retail",
+                            "score": 0.5602,
+                            "num": 114,
+                            "num_correct": null,
+                            "metadata": {
+                                "eligible": 114,
+                                "total": 114,
+                                "coverage": 1.0,
+                                "excluded": 0
+                            },
+                            "is_aggregate": false
+                        },
+                        {
+                            "name": "telecom",
+                            "score": 0.8828,
+                            "num": 114,
+                            "num_correct": null,
+                            "metadata": {
+                                "eligible": 114,
+                                "total": 114,
+                                "coverage": 1.0,
+                                "excluded": 0
+                            },
+                            "is_aggregate": false
+                        },
+                        {
+                            "name": "banking_knowledge",
+                            "score": 0.0652,
+                            "num": 97,
+                            "num_correct": null,
+                            "metadata": {
+                                "eligible": 97,
+                                "total": 97,
+                                "coverage": 1.0,
+                                "excluded": 0
+                            },
+                            "is_aggregate": false
+                        }
+                    ]
+                }
+            ],
+            "semantics": {
+                "semantic_id": "quality.pass_at_k.ratio",
+                "metric_name": "Pass^k",
+                "display_name": null,
+                "kind": "quality",
+                "direction": "higher_is_better",
+                "raw_unit": null,
+                "value_range": {
+                    "min": 0.0,
+                    "max": 1.0
+                },
+                "display_kind": "percent",
+                "display_multiplier": 100.0,
+                "display_unit": "%",
+                "display_precision": 1
+            }
+        },
+        {
+            "identity": {
+                "name": "accuracy",
+                "aggregation": "pass_hat_k",
+                "dimensions": {
+                    "k": 7
+                }
+            },
+            "legacy_name": null,
+            "num": 375,
+            "num_correct": null,
+            "score": 0.515,
+            "macro_score": 0.515,
+            "categories": [
+                {
+                    "name": [
+                        "default"
+                    ],
+                    "num": 375,
+                    "num_correct": null,
+                    "score": 0.515,
+                    "macro_score": 0.5043,
+                    "subsets": [
+                        {
+                            "name": "airline",
+                            "score": 0.56,
+                            "num": 50,
+                            "num_correct": null,
+                            "metadata": {
+                                "eligible": 50,
+                                "total": 50,
+                                "coverage": 1.0,
+                                "excluded": 0
+                            },
+                            "is_aggregate": false
+                        },
+                        {
+                            "name": "retail",
+                            "score": 0.5285,
+                            "num": 114,
+                            "num_correct": null,
+                            "metadata": {
+                                "eligible": 114,
+                                "total": 114,
+                                "coverage": 1.0,
+                                "excluded": 0
+                            },
+                            "is_aggregate": false
+                        },
+                        {
+                            "name": "telecom",
+                            "score": 0.8706,
+                            "num": 114,
+                            "num_correct": null,
+                            "metadata": {
+                                "eligible": 114,
+                                "total": 114,
+                                "coverage": 1.0,
+                                "excluded": 0
+                            },
+                            "is_aggregate": false
+                        },
+                        {
+                            "name": "banking_knowledge",
+                            "score": 0.058,
+                            "num": 97,
+                            "num_correct": null,
+                            "metadata": {
+                                "eligible": 97,
+                                "total": 97,
+                                "coverage": 1.0,
+                                "excluded": 0
+                            },
+                            "is_aggregate": false
+                        }
+                    ]
+                }
+            ],
+            "semantics": {
+                "semantic_id": "quality.pass_at_k.ratio",
+                "metric_name": "Pass^k",
+                "display_name": null,
+                "kind": "quality",
+                "direction": "higher_is_better",
+                "raw_unit": null,
+                "value_range": {
+                    "min": 0.0,
+                    "max": 1.0
+                },
+                "display_kind": "percent",
+                "display_multiplier": 100.0,
+                "display_unit": "%",
+                "display_precision": 1
+            }
+        },
+        {
+            "identity": {
+                "name": "accuracy",
+                "aggregation": "pass_hat_k",
+                "dimensions": {
+                    "k": 8
+                }
+            },
+            "legacy_name": null,
+            "num": 375,
+            "num_correct": null,
+            "score": 0.4986,
+            "macro_score": 0.4986,
+            "categories": [
+                {
+                    "name": [
+                        "default"
+                    ],
+                    "num": 375,
+                    "num_correct": null,
+                    "score": 0.4986,
+                    "macro_score": 0.4878,
+                    "subsets": [
+                        {
+                            "name": "airline",
+                            "score": 0.54,
+                            "num": 50,
+                            "num_correct": null,
+                            "metadata": {
+                                "eligible": 50,
+                                "total": 50,
+                                "coverage": 1.0,
+                                "excluded": 0
+                            },
+                            "is_aggregate": false
+                        },
+                        {
+                            "name": "retail",
+                            "score": 0.5,
+                            "num": 114,
+                            "num_correct": null,
+                            "metadata": {
+                                "eligible": 114,
+                                "total": 114,
+                                "coverage": 1.0,
+                                "excluded": 0
+                            },
+                            "is_aggregate": false
+                        },
+                        {
+                            "name": "telecom",
+                            "score": 0.8596,
+                            "num": 114,
+                            "num_correct": null,
+                            "metadata": {
+                                "eligible": 114,
+                                "total": 114,
+                                "coverage": 1.0,
+                                "excluded": 0
+                            },
+                            "is_aggregate": false
+                        },
+                        {
+                            "name": "banking_knowledge",
+                            "score": 0.0515,
+                            "num": 97,
+                            "num_correct": null,
+                            "metadata": {
+                                "eligible": 97,
+                                "total": 97,
+                                "coverage": 1.0,
+                                "excluded": 0
+                            },
+                            "is_aggregate": false
+                        }
+                    ]
+                }
+            ],
+            "semantics": {
+                "semantic_id": "quality.pass_at_k.ratio",
+                "metric_name": "Pass^k",
+                "display_name": null,
+                "kind": "quality",
+                "direction": "higher_is_better",
+                "raw_unit": null,
+                "value_range": {
+                    "min": 0.0,
+                    "max": 1.0
+                },
+                "display_kind": "percent",
+                "display_multiplier": 100.0,
+                "display_unit": "%",
+                "display_precision": 1
+            }
+        }
+    ],
+    "analysis": "N/A",
+    "perf_metrics": {
+        "summary": {
+            "n_samples": 15,
+            "latency": {
+                "mean": 21.023459,
+                "std": 29.698679,
+                "min": 5.356204,
+                "25%": 6.696132,
+                "50%": 12.161967,
+                "75%": 17.870893,
+                "90%": 35.450045,
+                "99%": 111.138137,
+                "max": 122.141335
+            },
+            "throughput": {
+                "avg_output_tps": 33.17,
+                "avg_req_ps": 0.0476
+            },
+            "usage": {
+                "input_tokens": {
+                    "mean": 23621.666667,
+                    "std": 13815.358015,
+                    "min": 3675.0,
+                    "25%": 11044.5,
+                    "50%": 21045.0,
+                    "75%": 38762.5,
+                    "90%": 39887.0,
+                    "99%": 41882.18,
+                    "max": 42178.0
+                },
+                "output_tokens": {
+                    "mean": 697.4,
+                    "std": 1319.809553,
+                    "min": 35.0,
+                    "25%": 71.0,
+                    "50%": 393.0,
+                    "75%": 528.0,
+                    "90%": 1306.4,
+                    "99%": 4719.04,
+                    "max": 5204.0
+                },
+                "total_tokens": {
+                    "mean": 24319.066667,
+                    "std": 14416.638981,
+                    "min": 3797.0,
+                    "25%": 11165.5,
+                    "50%": 21103.0,
+                    "75%": 39318.5,
+                    "90%": 40065.2,
+                    "99%": 46362.52,
+                    "max": 47382.0
+                },
+                "total_input_tokens": 354325,
+                "total_output_tokens": 10461,
+                "total_tokens_count": 364786
+            }
+        },
+        "coverage": {
+            "requests_with_metrics": 15,
+            "total_requests": 16
+        },
+        "metric_semantics": {
+            "n_samples": {
+                "semantic_id": "diagnostic.count.items",
+                "metric_name": "Samples",
+                "display_name": null,
+                "kind": "diagnostic",
+                "direction": "none",
+                "raw_unit": null,
+                "value_range": null,
+                "display_kind": "number",
+                "display_multiplier": null,
+                "display_unit": null,
+                "display_precision": 0
+            },
+            "latency": {
+                "semantic_id": "perf.latency.seconds",
+                "metric_name": "Latency",
+                "display_name": null,
+                "kind": "quality",
+                "direction": "lower_is_better",
+                "raw_unit": "s",
+                "value_range": null,
+                "display_kind": "number",
+                "display_multiplier": null,
+                "display_unit": "s",
+                "display_precision": 3
+            },
+            "throughput.avg_output_tps": {
+                "semantic_id": "perf.throughput.tokens_per_second",
+                "metric_name": "Output Throughput",
+                "display_name": null,
+                "kind": "quality",
+                "direction": "higher_is_better",
+                "raw_unit": "tok/s",
+                "value_range": null,
+                "display_kind": "number",
+                "display_multiplier": null,
+                "display_unit": "tok/s",
+                "display_precision": 2
+            },
+            "throughput.avg_req_ps": {
+                "semantic_id": "perf.throughput.requests_per_second",
+                "metric_name": "Request Throughput",
+                "display_name": null,
+                "kind": "quality",
+                "direction": "higher_is_better",
+                "raw_unit": "req/s",
+                "value_range": null,
+                "display_kind": "number",
+                "display_multiplier": null,
+                "display_unit": "req/s",
+                "display_precision": 2
+            },
+            "usage.input_tokens": {
+                "semantic_id": "diagnostic.count.items",
+                "metric_name": "Input Tokens",
+                "display_name": null,
+                "kind": "diagnostic",
+                "direction": "none",
+                "raw_unit": null,
+                "value_range": null,
+                "display_kind": "number",
+                "display_multiplier": null,
+                "display_unit": null,
+                "display_precision": 0
+            },
+            "usage.output_tokens": {
+                "semantic_id": "diagnostic.count.items",
+                "metric_name": "Output Tokens",
+                "display_name": null,
+                "kind": "diagnostic",
+                "direction": "none",
+                "raw_unit": null,
+                "value_range": null,
+                "display_kind": "number",
+                "display_multiplier": null,
+                "display_unit": null,
+                "display_precision": 0
+            },
+            "usage.total_tokens": {
+                "semantic_id": "diagnostic.count.items",
+                "metric_name": "Total Tokens",
+                "display_name": null,
+                "kind": "diagnostic",
+                "direction": "none",
+                "raw_unit": null,
+                "value_range": null,
+                "display_kind": "number",
+                "display_multiplier": null,
+                "display_unit": null,
+                "display_precision": 0
+            }
+        }
+    },
+    "primary_metric_identity": {
+        "name": "accuracy",
+        "aggregation": "pass_hat_k",
+        "dimensions": {
+            "k": 1
+        }
+    },
+    "primary_metric_unavailable_reason": null,
+    "judge_summary": null,
+    "execution_summary": {
+        "requested": 3000,
+        "succeeded": 3000,
+        "errored": 0,
+        "incomplete": false,
+        "subsets": {
+            "airline": {
+                "requested": 400,
+                "succeeded": 400,
+                "errored": 0
+            },
+            "retail": {
+                "requested": 912,
+                "succeeded": 912,
+                "errored": 0
+            },
+            "telecom": {
+                "requested": 912,
+                "succeeded": 912,
+                "errored": 0
+            },
+            "banking_knowledge": {
+                "requested": 776,
+                "succeeded": 776,
+                "errored": 0
+            }
+        }
+    },
+    "num": 375
+}

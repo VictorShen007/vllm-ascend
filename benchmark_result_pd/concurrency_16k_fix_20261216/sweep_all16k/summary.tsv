@@ -1,0 +1,6 @@
+cc	mode	status	itl_ms	tps	ttft_ms	p99_ttft_ms	completed	coverage	duration_s	note
+4	decode	completed	52.38	270.9	-	-	4	0.897	-	
+8	decode	completed	63.70	480.3	-	-	8	0.948	-	
+16	decode	completed	65.92	917.2	-	-	16	0.918	-	
+32	decode	completed	111.80	1061.5	-	-	32	0.937	-	
+64	decode	completed	135.19	1773.1	-	-	64	0.898	-	

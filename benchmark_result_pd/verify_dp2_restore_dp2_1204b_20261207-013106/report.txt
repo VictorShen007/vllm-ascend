@@ -1,0 +1,24 @@
+=== Step5 verify: profile=dp2 tag=restore_dp2_1204b ===
+    TP=4 PP=2 DP=2  load=bs16/in16K/out1K  maxlen=131072  port=8000
+    outdir=/data/lyq_pypto/colleague_1112/vllm-ascend/benchmark_result_pd/verify_dp2_restore_dp2_1204b_20261207-013106
+[ok] health=200
+[ok] service fingerprint = TP=4 PP=2 DP=2
+[ok] KV=481144 tokens（参考 481144；DP2 为各副本之和）
+[step] prefill gate bs16/16K/out1 ...
+[ok] prefill TPS=9969.90（门禁 9000）
+[step] decode 16×16K/1K × 3 轮 ...
+[ok] decode ITL p50=71.23ms  TPS=847.29  complete=16/16  coverage=0.943（参考 70.0ms / 860）
+[ok] accept mean_len=2.69 (pos0=99.3%, pos1=85.1%, pos2=84.8%)（mean_len/K = 89.7%，K=3）
+[step] cap_check（首都问答短答）n=16 ...
+[ok] cap_check（首都问答）15/16（基线 15-16/16）
+[step] long_smoke n=16 tokens>=2048 ...
+[ok] long_smoke stopped=12/16 bad=0（基线 12/16；rc=0）
+
+=== summary: profile=dp2 tag=restore_dp2_1204b ===
+  KV        481144 (ref 481144)
+  prefill   9969.90 TPS (gate 9000)
+  decode    ITL 71.23ms / TPS 847.29 / coverage 0.943 (ref 70.0ms / 860)
+  accept    mean_len=2.69 (pos0=99.3%, pos1=85.1%, pos2=84.8%) (mean_len/K=89.7%)
+  cap_check(首都问答) 15/16
+  long_smoke stopped=12/16 bad=0
+VERDICT=PASS  report=/data/lyq_pypto/colleague_1112/vllm-ascend/benchmark_result_pd/verify_dp2_restore_dp2_1204b_20261207-013106/report.txt

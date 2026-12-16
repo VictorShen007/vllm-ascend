@@ -1,0 +1,18 @@
+OK  req0  finish=length  tokens=2048  loop=None tail='"essentially different" or "up to symmetry", count distinct sets of segments in'
+OK  req1  finish=stop    tokens=693   loop=None tail='\\(2\\mid 4\\). Thus the only positive integer is \\(n=1\\). \\[ \\boxed{1} \\]'
+OK  req2  finish=stop    tokens=692   loop=None tail='3=63 \\] Therefore, the number of ordered pairs is \\[ \\boxed{63} \\]'
+OK  req3  finish=stop    tokens=928   loop=None tail='\\pmod 8 \\] Thus \\(k=6\\), and \\[ x=26+125(6)=776 \\] \\[ \\boxed{776} \\]'
+OK  req4  finish=length  tokens=2048  loop=None tail='1 Sum: group gcd1 k=1,5,7,11 -> 4*2=8. gcd2 k=2,10 ->2*4=8. gcd3 k=3'
+OK  req5  finish=stop    tokens=737   loop=None tail='\\(2\\mid 4\\). Thus the only positive integer is \\(n=1\\). \\[ \\boxed{1} \\]'
+OK  req6  finish=stop    tokens=596   loop=None tail='of positive divisors is \\[ (6+1)(2+1)(2+1)=7\\cdot 3\\cdot 3=63 \\] \\[ \\boxed{63} \\]'
+OK  req7  finish=stop    tokens=1358  loop=None tail='30\\equiv 6 \\pmod 8 \\] So \\[ x=125(6)+26=776 \\] \\[ \\boxed{776} \\]'
+OK  req8  finish=length  tokens=2048  loop=None tail='a regular 24-gon. Find the number of ways to draw 12 segments'
+OK  req9  finish=stop    tokens=618   loop=None tail='only positive integer is \\(n=1\\), so the sum is \\[ \\boxed{1}. \\]'
+OK  req10 finish=stop    tokens=613   loop=None tail='3=63 \\] Thus, the number of ordered pairs is \\[ \\boxed{63} \\]'
+OK  req11 finish=stop    tokens=1400  loop=None tail='\\pmod 8 \\] So \\(k=6\\), giving: \\[ x=125(6)+26=776 \\] \\[ \\boxed{776} \\]'
+OK  req12 finish=length  tokens=2048  loop=None tail='We can present table. Need ensure final answer in \\boxed{}. They requested'
+OK  req13 finish=stop    tokens=566   loop=None tail='only positive integer is \\(1\\), so the sum is \\[ \\boxed{1}. \\]'
+OK  req14 finish=stop    tokens=783   loop=None tail='of positive divisors is \\[ (6+1)(2+1)(2+1)=7\\cdot 3\\cdot 3=63 \\] \\[ \\boxed{63} \\]'
+OK  req15 finish=stop    tokens=853   loop=None tail='\\pmod 8 \\] So \\(k=6\\), giving \\[ x=125(6)+26=776 \\] \\[ \\boxed{776} \\]'
+
+[long_smoke] n=16 tokens>=2048 stopped=12 (12/16, min 8) bad=0

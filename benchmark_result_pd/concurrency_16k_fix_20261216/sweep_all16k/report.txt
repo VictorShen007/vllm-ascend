@@ -1,0 +1,20 @@
+=== Step5 concurrency sweep: cc=4,8,16,32,64 in=16384 out=1024（默认矩阵：全部 16K/1K）===
+    service=http://127.0.0.1:8000  日志KV=379695 tokens  guard_KV=1300000 usable(0.9)=1170000
+    outdir=/data/lyq_pypto/colleague_1112/vllm-ascend/benchmark_result_pd/fix_all16k_1216_20261216-023736  restart_each=0
+[cc=4] 纯 decode 口径（in=16384 out=1024，iters=3）
+[cc=8] 纯 decode 口径（in=16384 out=1024，iters=3）
+[cc=16] 纯 decode 口径（in=16384 out=1024，iters=3）
+[cc=32] 纯 decode 口径（in=16384 out=1024，iters=3）
+[cc=64] 纯 decode 口径（in=16384 out=1024，iters=3）
+
+=== summary ===
+cc  mode    status     itl_ms  tps     ttft_ms  p99_ttft_ms  completed  coverage  duration_s  note
+4   decode  completed  52.38   270.9   -        -            4          0.897     -               
+8   decode  completed  63.70   480.3   -        -            8          0.948     -               
+16  decode  completed  65.92   917.2   -        -            16         0.918     -               
+32  decode  completed  111.80  1061.5  -        -            32         0.937     -               
+64  decode  completed  135.19  1773.1  -        -            64         0.898     -               
+
+产物: /data/lyq_pypto/colleague_1112/vllm-ascend/benchmark_result_pd/fix_all16k_1216_20261216-023736
+  report.txt / summary.tsv / decode_cc*.log / serve_cc*.log / *.json
+VERDICT=PASS

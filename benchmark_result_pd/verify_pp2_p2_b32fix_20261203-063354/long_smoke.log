@@ -1,0 +1,18 @@
+OK  req0  finish=length  tokens=2048  loop=None tail='a different subset of the plane unless symmetric. So count fixed. Good.'
+OK  req1  finish=stop    tokens=547   loop=None tail='Therefore, the sum of all such positive integers is \\[ \\boxed{1}. \\]'
+OK  req2  finish=stop    tokens=661   loop=None tail='3=63. \\] Therefore, the number of ordered pairs is \\[ \\boxed{63} \\]'
+OK  req3  finish=stop    tokens=1251  loop=None tail='\\equiv 6 \\pmod 8 \\] So: \\[ x=125(6)+26=776 \\] \\[ \\boxed{776} \\]'
+OK  req4  finish=length  tokens=2048  loop=None tail='must draw all 12 diameters. Count 1. Good. Potential issue: For k=8,'
+OK  req5  finish=stop    tokens=564   loop=None tail='only positive integer is \\(n=1\\), and the sum is \\[ \\boxed{1}. \\]'
+OK  req6  finish=stop    tokens=614   loop=None tail='of positive divisors is \\[ (6+1)(2+1)(2+1)=7\\cdot 3\\cdot 3=63 \\] \\[ \\boxed{63} \\]'
+OK  req7  finish=stop    tokens=910   loop=None tail='\\pmod 8 \\] Thus \\(k=6\\), and \\[ x=26+125(6)=776 \\] \\[ \\boxed{776} \\]'
+OK  req8  finish=length  tokens=2048  loop=None tail='gcd=3: k=3,9 (2 values) count 8 each => 16 gcd=4: k=4 (1)'
+OK  req9  finish=stop    tokens=598   loop=None tail='Thus the sum of all such positive integers is \\[ \\boxed{1}. \\]'
+OK  req10 finish=stop    tokens=675   loop=None tail='3=63 \\] Therefore, the number of ordered pairs is \\[ \\boxed{63} \\]'
+OK  req11 finish=stop    tokens=1600  loop=None tail='30 \\equiv 6 \\pmod{8} \\] Thus, \\[ x=125(6)+26=776 \\] \\[ \\boxed{776} \\]'
+OK  req12 finish=length  tokens=2048  loop=None tail='the 12 segments." It doesn\'t mention "up to symmetry" or "noncongruent". In'
+OK  req13 finish=stop    tokens=609   loop=None tail='only positive integer is \\(n=1\\), so the sum is \\[ \\boxed{1}. \\]'
+OK  req14 finish=stop    tokens=560   loop=None tail='of positive divisors is: \\[ (6+1)(2+1)(2+1)=7\\cdot 3\\cdot 3=63 \\] \\[ \\boxed{63} \\]'
+OK  req15 finish=stop    tokens=923   loop=None tail='\\equiv 6 \\pmod 8 \\] Thus, \\[ x=26+125(6)=776 \\] \\[ \\boxed{776} \\]'
+
+[long_smoke] n=16 tokens>=2048 stopped=12 (12/16, min 8) bad=0

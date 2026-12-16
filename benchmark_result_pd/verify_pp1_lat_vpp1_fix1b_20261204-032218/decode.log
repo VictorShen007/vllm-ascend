@@ -1,0 +1,75 @@
+vLLM Prefill/Decode TPS Benchmark
+Target service: 127.0.0.1:8000
+Model: step5-preview-b
+Batch sizes: [16]
+Input lengths: [16384]
+Output lengths: [1024]
+Iterations: 3
+Statistics iterations: last 3 of 3
+Max connections: 1024
+Request timeouts: total=900s, connect=30s, read=900s
+Failure cleanup: mode=off, timeout=300s, poll=5s
+Parallel config: TP=16, PP=1, EP=1, DP=1
+Request logprobs: None
+Return token IDs: False
+Set weight_version: None
+
+💡 Enhanced Streaming API mode:
+   - Uses explicit output_lens from the benchmark configuration
+   - Gets max_seq_len from server_info endpoint automatically
+   - Uses streaming API with precise timestamp analysis
+   - Simplified logging for cleaner output
+Forcing return_token_ids=true because TPS token counting requires token_ids in streaming chunks.
+Loaded transformer config from: /data/lyq_pypto/colleague_1112/vllm-ascend/scripts/start/hf-config/config.json
+GPU FLOPS: 350.0 TFLOPS per GPU
+Prefill GPU FLOPS: 5600.0 TFLOPS total, Decode GPU FLOPS: 5600.0 TFLOPS total
+Health check response: 200
+Successfully connected to service 127.0.0.1:8000
+Using streaming API with random prompts for each request
+Return token IDs: True
+KV cache capacity source: --num-kv-cache CLI override, DP size: 1, Total KV cache size: 296746
+KV cache capacity source: --num-kv-cache CLI override
+  === Diagnostics (batch_size=16, input_len=1024) ===
+  decode_tps_e2e_window=142.11 tok/s (window=0.2885s, tokens=41, coverage=0.285)
+  ITL: avg=55.10ms, p50=53.95ms, p90=54.67ms, p99=70.12ms, samples=16
+  Token count: total=160, decode_candidates=144
+  Response chunk tokens: avg=1.57, p50=1.00, p90=2.90, max=4
+  Decode window quality: valid=True, token_coverage=0.285, duration=0.2885s, issues=[]
+
+Progress: 1/1
+Test configuration: batch_size=16, input_len=16384, max_tokens=1024 (auto-calculated)
+  Iteration 1/3
+  === Diagnostics (batch_size=16, input_len=16384) ===
+  decode_tps_e2e_window=156.34 tok/s (window=22.1888s, tokens=3469, coverage=0.212)
+  ITL: avg=99.89ms, p50=57.06ms, p90=57.82ms, p99=59.15ms, samples=971
+  Token count: total=16384, decode_candidates=16368
+  Response chunk tokens: avg=3.63, p50=4.00, p90=4.00, max=4
+  Decode window quality: valid=True, token_coverage=0.212, duration=22.1888s, issues=[]
+  Prefill TPS: 3183.96, Decode TPS E2E Window: 156.34
+  Iteration 2/3
+  16/16 requests incomplete
+  === Diagnostics (batch_size=16, input_len=16384) ===
+  decode_tps_e2e_window=0.00 tok/s (window=0.0000s, tokens=0, coverage=0.000)
+  ITL: avg=0.00ms, p50=0.00ms, p90=0.00ms, p99=0.00ms, samples=0
+  Token count: total=26, decode_candidates=15
+  Response chunk tokens: avg=1.18, p50=1.00, p90=1.90, max=3
+  Decode window quality: valid=False, token_coverage=0.000, duration=0.0000s, issues=['16/16 requests incomplete', 'first-token timestamps missing: 11/16', 'no complete request end timestamp', 'decode window duration is non-positive: 0.000000s', 'no decode tokens inside E2E window', 'no ITL samples inside E2E window', 'decode window token coverage too low: 0.000 < 0.200', 'decode_tps_e2e_window is non-positive: 0.00']
+  Configuration attempt 1/1 failed: benchmark quality check failed: 16/16 requests incomplete; first-token timestamps missing: 11/16; no complete request end timestamp; decode window duration is non-positive: 0.000000s; no decode tokens inside E2E window; no ITL samples inside E2E window; decode window token coverage too low: 0.000 < 0.200; decode_tps_e2e_window is non-positive: 0.00
+  Configuration test failed after retries: benchmark quality check failed: 16/16 requests incomplete; first-token timestamps missing: 11/16; no complete request end timestamp; decode window duration is non-positive: 0.000000s; no decode tokens inside E2E window; no ITL samples inside E2E window; decode window token coverage too low: 0.000 < 0.200; decode_tps_e2e_window is non-positive: 0.00
+
+========================================================================================================================
+Benchmark Results
+========================================================================================================================
+Model: step5-preview-b
+System Config: TP=16, PP=1, EP=1, DP=1, Precision=bf16
+Memory: KV Cache=296746, GPU Util=90.0%
+GPU FLOPS: 350 TFLOPS/GPU, 5600 TFLOPS total
+Stage GPU FLOPS: Prefill=5600, Decode=5600
+
+Config                    Prefill TPS     Decode TPS E2E  Prefill Lat(s)  Decode Lat(s)  
+----------------------------------------------------------------------------------------------------
+bs16_input16384_output1024 failed          benchmark quality check failed: 16/16 requests incomple
+
+Results saved to: /data/lyq_pypto/colleague_1112/vllm-ascend/benchmark_result_pd/verify_pp1_lat_vpp1_fix1b_20261204-032218/decode.json
+
+Benchmark failed configurations: bs16_input16384_output1024

@@ -1,0 +1,18 @@
+OK  req0  finish=length  tokens=2048  loop=None tail='0-8-16-0 triangle. Yes no perfect matching. For d=16 same length as 8'
+OK  req1  finish=stop    tokens=589   loop=None tail='So the sum of all such positive integers is \\[ \\boxed{1}. \\]'
+OK  req2  finish=stop    tokens=754   loop=None tail='pair \\((a,b)\\), so the number of ordered pairs is \\[ \\boxed{63} \\]'
+OK  req3  finish=stop    tokens=1201  loop=None tail='\\equiv 6 \\pmod 8 \\] So: \\[ x=125(6)+26=776 \\] \\[ \\boxed{776} \\]'
+OK  req4  finish=length  tokens=2048  loop=None tail='i+8, i+16, back to i+24=i. Edges are triangle among each residue mod'
+OK  req5  finish=stop    tokens=571   loop=None tail='only positive integer is \\(n=1\\), so the sum is \\[ \\boxed{1} \\]'
+OK  req6  finish=stop    tokens=556   loop=None tail='3=63 \\] Thus, the number of ordered pairs is \\[ \\boxed{63} \\]'
+OK  req7  finish=stop    tokens=1166  loop=None tail='k\\equiv 6 \\pmod 8 \\] So \\[ x=125(6)+26=776 \\] \\[ \\boxed{776} \\]'
+OK  req8  finish=length  tokens=2048  loop=None tail='maps residue mod g to residue+1, so cycles permuted cyclically. Rotations by'
+OK  req9  finish=stop    tokens=532   loop=None tail='\\(2\\mid 4\\). Therefore the only positive integer is \\(n=1\\). \\[ \\boxed{1} \\]'
+OK  req10 finish=stop    tokens=660   loop=None tail='number of divisors is: \\[ (6+1)(2+1)(2+1)=7\\cdot 3\\cdot 3=63 \\] \\[ \\boxed{63} \\]'
+OK  req11 finish=stop    tokens=892   loop=None tail='\\pmod 8 \\] So \\(k=6\\), giving \\[ x=125(6)+26=776 \\] \\[ \\boxed{776} \\]'
+OK  req12 finish=length  tokens=2048  loop=None tail='include segments that are sides of the 24-gon? Yes. Need maybe count'
+OK  req13 finish=stop    tokens=601   loop=None tail='only positive integer is \\(n=1\\), so the sum is \\[ \\boxed{1}. \\]'
+OK  req14 finish=stop    tokens=626   loop=None tail='3=63 \\] Therefore, the number of ordered pairs is \\[ \\boxed{63} \\]'
+OK  req15 finish=stop    tokens=1288  loop=None tail='\\] So: \\[ x=125(6)+26=776 \\] Therefore, the remainder is: \\[ \\boxed{776} \\]'
+
+[long_smoke] n=16 tokens>=2048 stopped=12 (12/16, min 8) bad=0

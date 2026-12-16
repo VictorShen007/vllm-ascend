@@ -1,0 +1,14 @@
+=== Step5 concurrency sweep: cc=8 in=16384 out=1024（默认矩阵：全部 16K/1K）===
+    service=http://127.0.0.1:8000  日志KV=379695 tokens  guard_KV=1300000 usable(0.9)=1170000
+    outdir=/data/lyq_pypto/colleague_1112/vllm-ascend/benchmark_result_pd/fix_restart_cc8_20261216-025837  restart_each=1
+[note] 官方复现：每个并发档前重启服务；快速体检可设 0
+[restart] deploy_pp4.sh fix_restart_cc8_cc8（GMU=0.92 默认）
+[cc=8] 纯 decode 口径（in=16384 out=1024，iters=1）
+
+=== summary ===
+cc  mode    status     itl_ms  tps    ttft_ms  p99_ttft_ms  completed  coverage  duration_s  note
+8   decode  completed  66.48   449.4  -        -            8          0.935     -               
+
+产物: /data/lyq_pypto/colleague_1112/vllm-ascend/benchmark_result_pd/fix_restart_cc8_20261216-025837
+  report.txt / summary.tsv / decode_cc*.log / serve_cc*.log / *.json
+VERDICT=PASS

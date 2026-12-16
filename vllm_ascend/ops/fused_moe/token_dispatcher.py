@@ -20,6 +20,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import os
 from abc import ABC, abstractmethod
 from typing import Generic
 
@@ -49,11 +50,17 @@ from vllm_ascend.ops.fused_moe.dataclass.token_dispatcher import (
     TMoECombineMetadata,
 )
 from vllm_ascend.ops.fused_moe.moe_utils import async_all_to_all, gather_from_sequence_parallel_region
+from vllm_ascend.ops.step5_fused_routing import step5_mask_topk_weights
 from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import should_skip_allreduce_across_dp_group
 
 EXPERT_TOKEN_NUMS_TYPE_CUMSUM = 0
 EXPERT_TOKEN_NUMS_TYPE_COUNT = 1
+
+# S7-3（从 60ms 树移植，2026-11-19）：EP-range mask 由 8 个 aclnn 小算子
+# （Cast/GreaterEqual/Less/LogicalAnd/Mul + Cast，~14us/层）合成 1 个 Triton，
+# 逐位一致。仅在 VLLM_STEP5_NO_EXPERT_INDEX=1 的区间掩码分支生效。
+_STEP5_FUSED_MASK = os.environ.get("VLLM_STEP5_FUSED_MASK", "1") == "1"
 
 
 def _get_expert_token_nums_type(token_dispatch_input: MoETokenDispatchInput) -> int:
@@ -386,8 +393,33 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
             hidden_states = hidden_states * topk_weights.to(hidden_states.dtype)
         if expert_map is not None:
             global_num_experts = len(expert_map) + global_redundant_expert_num
-            mask = expert_map[topk_ids] != -1
-            topk_weights = topk_weights * mask
+            # S1（从我们 60ms 树移植，10-22 图模式修复集）：
+            # ``expert_map[topk_ids]`` 生成 aclnnIndex(IndexCheck)，其首个 node 在
+            # ACLGraph replay 时会 MTE invalid GM trap —— 图内 trap 不向上抛，
+            # 表现为 stream 上任务永不完成 + AICore 0%（11-17 实测 PP0 四个 TP
+            # rank 全部卡死在该步之后的 replay sync）。本仓 EP 下专家是线性放置
+            # （rank_in_group * num_experts_local 起连续一段），所以区间掩码与
+            # ``expert_map[topk_ids] != -1`` 等价，且只走 compare/sel，无 index。
+            # 默认关（0 = 上游写法），图模式生产配置设 VLLM_STEP5_NO_EXPERT_INDEX=1。
+            import os as _os
+
+            if _os.environ.get("VLLM_STEP5_NO_EXPERT_INDEX", "1") == "1":
+                first_expert_idx = get_ep_group().rank_in_group * self.num_experts_local
+                last_expert_idx = first_expert_idx + self.num_experts_local
+                if _STEP5_FUSED_MASK:
+                    # S7-3：一个 Triton launch 取代 8 个 aclnn 小算子。
+                    topk_weights = step5_mask_topk_weights(
+                        topk_weights, topk_ids, first_expert_idx, last_expert_idx
+                    )
+                    mask = None
+                else:
+                    mask = (topk_ids >= first_expert_idx) & (
+                        topk_ids < last_expert_idx
+                    )
+            else:
+                mask = expert_map[topk_ids] != -1
+            if mask is not None:  # S7-3 融合分支已经产出掩码后的权重
+                topk_weights = topk_weights * mask
             first_expert_idx = get_ep_group().rank_in_group * self.num_experts_local
             last_expert_idx = first_expert_idx + self.num_experts_local
         else:

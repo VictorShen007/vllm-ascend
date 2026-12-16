@@ -1,0 +1,18 @@
+OK  req0  finish=length  tokens=2048  loop=None tail='Chord length for k and 24-k same. We restrict k=1..12. For k=8'
+OK  req1  finish=stop    tokens=648   loop=None tail='only positive integer is \\(n=1\\), so the sum is \\[ \\boxed{1}. \\]'
+OK  req2  finish=stop    tokens=508   loop=None tail='of positive divisors is \\[ (6+1)(2+1)(2+1)=7\\cdot 3\\cdot 3=63 \\] \\[ \\boxed{63} \\]'
+OK  req3  finish=stop    tokens=917   loop=None tail='6 \\pmod{8} \\] So \\(k=6\\), giving: \\[ x=125(6)+26=776 \\] \\[ \\boxed{776} \\]'
+OK  req4  finish=length  tokens=2048  loop=None tail='1≤k≤12. The allowed segments join i to i+k mod 24. Let d=gcd'
+OK  req5  finish=stop    tokens=574   loop=None tail='\\(2\\mid 4\\). Therefore the only positive integer is \\(n=1\\). \\[ \\boxed{1} \\]'
+OK  req6  finish=stop    tokens=575   loop=None tail='of positive divisors is \\[ (6+1)(2+1)(2+1)=7\\cdot 3\\cdot 3=63 \\] \\[ \\boxed{63} \\]'
+OK  req7  finish=stop    tokens=831   loop=None tail='\\pmod 8 \\] So \\(k=6\\), giving \\[ x=125(6)+26=776 \\] \\[ \\boxed{776} \\]'
+OK  req8  finish=length  tokens=2048  loop=None tail='count 0 9 d=3 L=8 count 8 10 d=2 L=12 count 4'
+OK  req9  finish=stop    tokens=564   loop=None tail='only positive integer is \\(n=1\\). Therefore, the sum is \\[ \\boxed{1}. \\]'
+OK  req10 finish=stop    tokens=779   loop=None tail='of positive divisors is \\[ (6+1)(2+1)(2+1)=7\\cdot 3\\cdot 3=63. \\] \\[ \\boxed{63} \\]'
+OK  req11 finish=stop    tokens=1091  loop=None tail='\\pmod 8 \\] So \\(k=6\\), giving \\[ x=125(6)+26=776 \\] \\[ \\boxed{776} \\]'
+OK  req12 finish=length  tokens=2048  loop=None tail='maybe there is another interpretation: "12 segments of equal lengths" could mean'
+OK  req13 finish=stop    tokens=652   loop=None tail='Hence the sum of all such positive integers is \\[ \\boxed{1}. \\]'
+OK  req14 finish=stop    tokens=540   loop=None tail='of positive divisors is \\[ (6+1)(2+1)(2+1)=7\\cdot 3\\cdot 3=63. \\] \\[ \\boxed{63} \\]'
+OK  req15 finish=stop    tokens=1008  loop=None tail='k\\equiv 6 \\pmod 8 \\] So \\[ x=125(6)+26=776 \\] \\[ \\boxed{776} \\]'
+
+[long_smoke] n=16 tokens>=2048 stopped=12 (12/16, min 8) bad=0

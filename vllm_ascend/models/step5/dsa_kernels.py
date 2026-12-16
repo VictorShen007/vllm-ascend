@@ -36,7 +36,6 @@ to feed Hopper WGMMA operands from shared memory and Triton chooses its own oper
 layouts. Producer and consumer are both in this file, so the layout is ours to pick.
 """
 
-import logging
 import os
 
 import torch
@@ -49,40 +48,6 @@ from vllm_ascend.device.hardware_profile import (
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num
 
 
-def _capture_event_barrier() -> None:
-    """Record+wait an event so producer->consumer ordering survives graph replay."""
-    if os.environ.get("VLLM_STEP5_CAPTURE_STAGE_EVENT", "1") != "1":
-        return
-    ev = torch.npu.Event()
-    ev.record()
-    torch.npu.current_stream().wait_event(ev)
-
-
-def _sync_host_ordering() -> None:
-    """Order back-to-back same-stream kernels on 910B2C.
-
-    The 910B2C scheduler may run consecutive same-stream kernels concurrently,
-    so a consumer can start before its producer finishes.  A real device sync
-    is required in eager; under ACL-graph capture an event barrier is used
-    instead because a host sync cannot be recorded.
-    """
-    try:
-        from vllm.forward_context import get_forward_context
-
-        fc = get_forward_context()
-    except Exception:  # noqa: BLE001
-        fc = None
-    if fc is not None and getattr(fc, "capturing", False):
-        _capture_event_barrier()
-        return
-    try:
-        if torch.npu.is_current_stream_capturing():
-            return
-    except Exception:  # noqa: BLE001
-        pass
-    torch.npu.synchronize()
-
-
 # Step-4 compresses every 8 consecutive tokens into one summary vector. The CuTe kernels
 # hard-specialize on this; we keep it a parameter but never exercise anything else.
 REGION_BLOCK_SIZE = 8
@@ -93,6 +58,78 @@ PROXY_DIM = 256
 # so the scan runs at ~1/16 of the machine. VLLM_STEP5_SEG_PARALLEL=0 restores
 # the single-block-per-chunk path.
 _SEG_PARALLEL = os.environ.get("VLLM_STEP5_SEG_PARALLEL", "1") != "0"
+
+# 12-08: bound the Triton specializations of the indexer prep scan. `chunk_rows`
+# is derived from the live request shape (`total_tokens`/`seq_k`), so the natural
+# value changes almost every turn; every distinct value compiles/loads a new
+# `_prepare_indexer_segments_scan` module (65 new variants in the 72-minute
+# 12-07 tau^3 window, then `Failed to create the module object`, OPS 207001 /
+# AddMemoryPool). Snapping to a power-of-two ladder keeps `chunk_rows` a multiple
+# of the Q-tile stride (chunk boundaries stay tile-aligned, so the SEG_ALIGNED
+# affine store is unaffected) while bounding the variant set. =0 restores the
+# unbounded natural value.
+_CHUNK_ROWS_BUCKET = os.environ.get("VLLM_STEP5_CHUNK_ROWS_BUCKET", "1") != "0"
+
+# Optional one-line-per-variant trace for validating that the chunk-size ladder
+# actually bounds the specialization set (default off).
+_SCAN_TRACE = os.environ.get("VLLM_STEP5_SCAN_TRACE", "0") == "1"
+_SCAN_TRACE_SEEN: set = set()
+
+
+def _bucket_chunk_rows(chunk_rows: int, rows_per_tile: int) -> int:
+    """Snap a request-derived chunk size up to the next power of two.
+
+    ``rows_per_tile`` is a power of two and ``chunk_rows`` is a multiple of it,
+    so the bucket stays tile-aligned and the masked tail scan keeps the same
+    semantics; only the chunk partition (and therefore the compiled variant)
+    changes.
+    """
+    if chunk_rows <= 0:
+        return chunk_rows
+    value = max(rows_per_tile, chunk_rows)
+    bucket = 1 << (value - 1).bit_length()
+    return max(bucket, rows_per_tile)
+
+
+# S5-indexer（11-19 晚场，从我们 60ms 树移植）：decode/verify 的 batch 很小
+# （groups×rows ≤ 128），64 行 Q tile 里绝大多数是 padding，而带 mask 的、
+# 行索引数据相关的 store 在 910B 上会降级成逐元素标量 store —— 60ms 树实测
+# 占该 kernel ~93% 的时间。改成「一行 Q tile + 完全仿射无 mask store」后
+# `aiv_mte3` 从 0.94 掉下来（同形状 selector 上 6030us → 182us）。
+# 默认 **开**（11-19 两轮验收：decode bs16 ITL p50 186→123/124ms、TPS 330→499/500，
+# prefill 无回归、accept 持平、n=16 15–16/16）。=0 回退旧行为（带 mask 的 store +
+# 64 行 tile），=2 只换 tile 保留 mask store（二分定位用）。
+_INDEXER_SEG_MODE = os.environ.get("VLLM_STEP5_INDEXER_SEG_ALIGNED", "1")
+_INDEXER_SEG_ALIGNED = _INDEXER_SEG_MODE in ("1", "2")
+_INDEXER_SEG_STORE = _INDEXER_SEG_MODE == "1"
+
+# 11-20：`_prepare_indexer_cache` 的 dead-tile 早退（见该 kernel 的 docstring）。
+# 默认开：实测 195–212us → 62us/call，live 行逐位一致；=0 回退全量零填充。
+_INDEXER_PREP_SKIP = os.environ.get("VLLM_STEP5_INDEXER_PREP_SKIP", "1") != "0"
+
+# 11-20：`_indexer_logits_kernel` 的 dead-K-tile 早退（见 `_indexer_logits_seg_tile`）。
+# logits 的列宽是 max_model_len 定下的 region 上界（128k/8 = 16384 = 128 个 K tile），
+# 而 16K 上下文只有 16 个 tile 有效；原写法每个 program 对每个 segment 都 load
+# 一块 64 KiB 的 `prepared_cache` 再做 [16,128]x[128,256] 的 dot，整块输出却恒为 0。
+# 默认开：单卡 bs16 MTP3 verify（16 请求 x 4 行 / 16K）= 314.5 → 142.2us/call，
+# 整个 `indexer_logits_paged` 530 → 358us/call，全列逐位一致；每 stage 6 个 DSA 层。
+# =0 回退（无条件 load + dot）。
+_INDEXER_LOGITS_SKIP = os.environ.get("VLLM_STEP5_INDEXER_LOGITS_SKIP", "1") != "0"
+
+# 11-20：`topk_select_new` 的 re-ascend 段（把 top-k 结果按 region id 升序重排）
+# 默认走**单 kernel** 融合实现（见 `_reascend_topk_kernel`）。原 torch 链在
+# 910B 上是每 DSA 层 10 条 aclnn 任务（Cast→Greater→ZerosLike→ScatterElements→
+# Cumsum→Gather→Sub→Full→ScatterElements→Contiguous），11-19 profile 实测
+# ~1.5–2 ms/step。取值：1 = 融合（默认）、2 = 原 torch 链（对照/回退）、
+# 0 = 完全不做 re-ascend（仅用于图模式定位，GBSA 要求 id 升序）。
+_TOPK_REASCEND_MODE = os.environ.get("VLLM_STEP5_TOPK_REASCEND", "1")
+# 融合 re-ascend 的 rank 段是 O(rows x k^2)：decode/verify 的 rows 是
+# groups x (1+K) x 请求数（bs16 = 几十），prefill 的 rows = 一个 chunk 的 token
+# 数（16K chunk = 16384，groups 再乘一次）。prefill 走 torch 链的原因不是它更快
+# （单卡扫描 fused 在每个 rows 上都更快），而是 prefill 跑在 torch.compile 里、
+# 这条链会被 Inductor 融合；换成不可融合的外挂 kernel 反而更慢 —— 实测 bs16
+# prefill 15,113 -> 12,821 TPS（-15%）。因此按工作量设闸门，只接管 decode。
+_REASCEND_MAX_WORK = 1 << 29
 
 
 def shared_table_stride(block_table: torch.Tensor) -> int:
@@ -737,16 +774,14 @@ def quantize_activations_e4m3(tensor: torch.Tensor) -> torch.Tensor:
 
 
 @triton.jit
-def _prepare_indexer_cache(
+def _prepare_indexer_cache_tile(
     cache_ptr, block_table_ptr, prepared_ptr, valid_ptr,
-    seq_k, padded_rows, block_table_cols,
+    req, rows, seq_k, padded_rows, block_table_cols,
     stride_page, stride_region, stride_dim, stride_table_row, stride_table_col,
     SUMMARIES_PER_PAGE: tl.constexpr, PROXY_DIM: tl.constexpr,
-    HAS_CACHE: tl.constexpr, BLOCK_R: tl.constexpr, BLOCK_D: tl.constexpr,
+    HAS_CACHE: tl.constexpr, BLOCK_D: tl.constexpr,
 ):
-    """Gather logical pages and widen once, before the persistent CV kernel."""
-    req = tl.program_id(1)
-    rows = tl.program_id(0) * BLOCK_R + tl.arange(0, BLOCK_R)
+    """One ``BLOCK_R``-row gather/widen tile (shared by both skip modes)."""
     dims = tl.arange(0, BLOCK_D)
     page_cols = rows // SUMMARIES_PER_PAGE
     pages = tl.load(
@@ -769,6 +804,232 @@ def _prepare_indexer_cache(
     )
     tl.store(valid_ptr + req.to(tl.int64) * padded_rows + rows,
              live.to(tl.int32), mask=rows < padded_rows)
+
+
+@triton.jit
+def _prepare_indexer_cache_tile_paged(
+    cache_ptr, block_table_ptr, prepared_ptr, valid_ptr,
+    req, start, seq_k, padded_rows, block_table_cols,
+    stride_page, stride_region, stride_dim, stride_table_row, stride_table_col,
+    SUMMARIES_PER_PAGE: tl.constexpr, PROXY_DIM: tl.constexpr,
+    HAS_CACHE: tl.constexpr, BLOCK_R: tl.constexpr, BLOCK_D: tl.constexpr,
+    I64: tl.constexpr,
+):
+    """``_prepare_indexer_cache_tile`` with one page per static iteration.
+
+    11-28：一个 ``BLOCK_R`` 行 tile 只碰 ``BLOCK_R // SPP`` 个页，每页的
+    ``SPP*BLOCK_D`` 个元素在 cache 里连续（stride_region == PROXY_DIM ==
+    BLOCK_D 时整页连续）。旧写法把页号摊到 BLOCK_R 行上，按 (row, dim) 共
+    BLOCK_R*BLOCK_D 条 lane 逐条算 int64 地址并做一次 ``rows % SPP``；in-graph
+    实测 aiv_scalar_ratio=0.64、176us/次。这里页号只出现在 static 循环的标量
+    里，页内 [SPP, BLOCK_D] 是纯仿射块，向量核按整页发 load/store；写回与
+    valid 语义和旧路径逐位相同（dead 行仍写 0）。
+
+    ``I64``：host 侧按元素偏移上界选 int32/int64；两个缓冲的最大偏移都在
+    2^31 内时用 int32，省 UB 与标量运算，否则退回 int64。
+    """
+    NPAGE: tl.constexpr = BLOCK_R // SUMMARIES_PER_PAGE
+    col_base = start // SUMMARIES_PER_PAGE
+    req_off_valid = req.to(tl.int64) * padded_rows
+    reg = tl.arange(0, SUMMARIES_PER_PAGE)
+    dims = tl.arange(0, BLOCK_D)
+    dim_mask = dims < PROXY_DIM
+    for p in tl.static_range(NPAGE):
+        raw_col = col_base + p
+        col_ok = raw_col < block_table_cols
+        col = tl.maximum(tl.minimum(raw_col, block_table_cols - 1), 0)
+        page = tl.load(
+            block_table_ptr + req.to(tl.int64) * stride_table_row
+            + col.to(tl.int64) * stride_table_col,
+        )
+        page_ok = col_ok & (page >= 0) & HAS_CACHE
+        if I64:
+            base = tl.where(page_ok, page, 0).to(tl.int64) * stride_page
+            off_region = reg.to(tl.int64) * stride_region
+            off_dim = dims.to(tl.int64) * stride_dim
+        else:
+            base = tl.where(page_ok, page, 0).to(tl.int32) * stride_page
+            off_region = reg.to(tl.int32) * stride_region
+            off_dim = dims.to(tl.int32) * stride_dim
+        row_ok = page_ok & (reg >= 0)
+        values = tl.load(
+            cache_ptr + base + off_region[:, None] + off_dim[None, :],
+            mask=row_ok[:, None] & dim_mask[None, :],
+            other=0.0,
+        ).to(tl.bfloat16)
+        rows = start + p * SUMMARIES_PER_PAGE + reg
+        tl.store(
+            prepared_ptr
+            + (req_off_valid + rows[:, None]) * BLOCK_D
+            + dims[None, :],
+            values,
+            mask=rows[:, None] < padded_rows,
+        )
+        tl.store(
+            valid_ptr + req_off_valid + rows,
+            (row_ok & (rows < seq_k)).to(tl.int32),
+            mask=rows < padded_rows,
+        )
+
+
+@triton.jit
+def _prepare_indexer_cache(
+    cache_ptr, block_table_ptr, prepared_ptr, valid_ptr,
+    seq_k, padded_rows, block_table_cols,
+    stride_page, stride_region, stride_dim, stride_table_row, stride_table_col,
+    SUMMARIES_PER_PAGE: tl.constexpr, PROXY_DIM: tl.constexpr,
+    HAS_CACHE: tl.constexpr, BLOCK_R: tl.constexpr, BLOCK_D: tl.constexpr,
+    SKIP_DEAD: tl.constexpr, TILES: tl.constexpr = 1, PROBE_MODE: tl.constexpr = 1,
+    PAGED: tl.constexpr = 0, I64: tl.constexpr = 1,
+    seq_lens_ptr=None, BOUND_SKIP: tl.constexpr = 0, PAGE_TOKENS: tl.constexpr = 0,
+):
+    """Gather logical pages and widen once, before the persistent CV kernel.
+
+    ``SKIP_DEAD``（11-20，S5 后续）：``padded_rows`` 是 **max_model_len** 定下的
+    region 上界（128k/8 = 16384），而一次 decode 只有 ``context_len/8`` 个 region
+    有效（16K 上下文 = 2048，即 87.5% 的 tile 是 dead）。dead tile 上唯一的工作是
+    一次 bf16 零写，但 grid 有 1024 个 program、910B 每个 program 的固定开销
+    ~50us —— 整 kernel 实测 195–212us。改成先做一次页表探测，整 tile 全 dead 时
+    只补 ``key_valid = 0`` 就退出：实测 195 → 62us。
+
+    11-26（图模式下的 program 数优化）：in-graph 该 kernel 仍占 174us/次 × 6 层
+    × 4 stage = 4.0ms/ITL。in-graph 的成本几乎全是 **program 调度**（4096 个
+    program，87.5% 只做探测就退出），与真实搬运量无关。两处改动：
+      1. ``TILES``：一个 program 串行处理 TILES 个 tile，grid 按比例缩小
+         （4096 → 1024），探测总量不变，但 program 数 / 波次降到 1/4。
+      2. 探测从 ``BLOCK_R/SPP`` 次**串行标量 load**（互相依赖的 any_live 链）
+         改成**一次向量 load + 一次 lane 内 reduce**，单 program 延迟从
+         ~8 次 GM 往返降到 1 次。
+    两种改法都**逐位一致**（microbench 对拍 live 行 + key_valid 全等）。
+
+    dead 行的 ``prepared_cache`` 此时是未初始化内存，但消费端 ``_indexer_logits_kernel``
+    用 ``key_ok``（= ``key_valid != 0``）在 store 时 ``tl.where`` 选 0，不参与任何
+    可见输出；``topk_select_new`` 只读 ``lengths`` 之前的列。
+
+    ``BOUND_SKIP``（11-30，默认开）：上面的探测早退是 **eager** 口径（195→62us）；
+    in-graph 里每个 program 仍要把 16 个 tile 逐个探测 + 清 valid，eager
+    microbench 显示全 dead 也要 26–27us/次（16K 上下文整 kernel 52us，6 层 ×
+    4 stage ⇒ 0.96ms/步/段）。这里把 **device 侧** 的可见 region 上界
+    ``ceil(seq_len/PAGE_TOKENS)*SPP`` 读进来（每步刷新、图内回放），program 的
+    tile 循环退化成 runtime trip count：整段都在上界之外的 program 一次迭代都不
+    执行；被跳过的尾段用**一次连续向量 store** 清 ``key_valid``（与旧逐 tile 清零
+    写出的内容相同）。上界内的 tile 仍走原来的页表探测/写回，语义不变。
+    约束（host 侧保证）：``TILES*BLOCK_R`` 是 2 的幂。
+    """
+    req = tl.program_id(1)
+    prog_start = tl.program_id(0) * TILES * BLOCK_R
+    if BOUND_SKIP:
+        seq_len = tl.load(seq_lens_ptr + req.to(tl.int64)).to(tl.int32)
+        bound = tl.minimum(
+            seq_k,
+            ((seq_len + PAGE_TOKENS - 1) // PAGE_TOKENS) * SUMMARIES_PER_PAGE,
+        )
+        rem = bound - prog_start
+        n_tiles = tl.minimum(
+            TILES, tl.where(rem > 0, (rem + BLOCK_R - 1) // BLOCK_R, 0)
+        )
+    else:
+        n_tiles = TILES
+    if SKIP_DEAD:
+        # ``PROBE_MODE``：dead-tile 早退的探测形态（见 kernel docstring）。
+        #   1 = 每 tile 一次向量 load（默认；in-graph 实测 prep 174→130us）
+        #   2 = 一个 program 的 TILES 个 tile 一次 load（4096→512 program；
+        #       实测 156us，更差：live body 在 program 内串行 8 份）
+        #   0 = 每 tile 的串行标量链（原始写法）
+        live_any = tl.zeros((TILES,), tl.int32)
+        if PROBE_MODE == 2:
+            ncol: tl.constexpr = BLOCK_R // SUMMARIES_PER_PAGE
+            span = tl.arange(0, TILES * ncol)
+            first_col = (tl.program_id(0) * TILES * BLOCK_R) // SUMMARIES_PER_PAGE
+            # block_table 的列数可能小于 padded_rows/PP；越界列夹回最后一列
+            # （最坏只是把 tile 当 live、走完整 body，结果仍正确）。
+            col = tl.maximum(tl.minimum(first_col + span, block_table_cols - 1), 0)
+            page = tl.load(
+                block_table_ptr + req.to(tl.int64) * stride_table_row
+                + col.to(tl.int64) * stride_table_col,
+            )
+            live_any = tl.max(
+                tl.reshape((page >= 0).to(tl.int32), (TILES, ncol)), axis=1
+            )
+        for ti in range(0, n_tiles):
+            start = prog_start + ti * BLOCK_R
+            rows = start + tl.arange(0, BLOCK_R)
+            col_base = start // SUMMARIES_PER_PAGE
+            if PROBE_MODE == 2:
+                any_live = tl.sum(
+                    tl.where(tl.arange(0, TILES) == ti, live_any, 0)
+                )
+            elif PROBE_MODE == 1:
+                offs = tl.arange(0, BLOCK_R // SUMMARIES_PER_PAGE)
+                col = tl.maximum(tl.minimum(col_base + offs, block_table_cols - 1), 0)
+                page = tl.load(
+                    block_table_ptr + req.to(tl.int64) * stride_table_row
+                    + col.to(tl.int64) * stride_table_col,
+                )
+                any_live = tl.max((page >= 0).to(tl.int32))
+            else:
+                any_live = 0
+                for off in tl.static_range(BLOCK_R // SUMMARIES_PER_PAGE):
+                    col = tl.maximum(tl.minimum(col_base + off, block_table_cols - 1), 0)
+                    page = tl.load(
+                        block_table_ptr + req.to(tl.int64) * stride_table_row
+                        + col.to(tl.int64) * stride_table_col,
+                    )
+                    any_live = any_live | (page >= 0).to(tl.int32)
+            if (any_live > 0) & (start < seq_k) & HAS_CACHE:
+                if PAGED:
+                    _prepare_indexer_cache_tile_paged(
+                        cache_ptr, block_table_ptr, prepared_ptr, valid_ptr,
+                        req, start, seq_k, padded_rows, block_table_cols,
+                        stride_page, stride_region, stride_dim, stride_table_row, stride_table_col,
+                        SUMMARIES_PER_PAGE=SUMMARIES_PER_PAGE, PROXY_DIM=PROXY_DIM,
+                        HAS_CACHE=HAS_CACHE, BLOCK_R=BLOCK_R, BLOCK_D=BLOCK_D,
+                        I64=I64,
+                    )
+                else:
+                    _prepare_indexer_cache_tile(
+                        cache_ptr, block_table_ptr, prepared_ptr, valid_ptr,
+                        req, rows, seq_k, padded_rows, block_table_cols,
+                        stride_page, stride_region, stride_dim, stride_table_row, stride_table_col,
+                        SUMMARIES_PER_PAGE=SUMMARIES_PER_PAGE, PROXY_DIM=PROXY_DIM,
+                        HAS_CACHE=HAS_CACHE, BLOCK_D=BLOCK_D,
+                    )
+            else:
+                tl.store(valid_ptr + req.to(tl.int64) * padded_rows + rows,
+                         tl.zeros((BLOCK_R,), tl.int32), mask=rows < padded_rows)
+        if BOUND_SKIP:
+            # 被 bound 跳过的尾段，一次连续向量 store 清零（等价于旧逐 tile
+            # 的 dead 分支；只覆盖本 program 的 [n_tiles*BLOCK_R, TILES*BLOCK_R)，
+            # 最后一个 program 越界部分由 mask 截掉）。
+            tail = tl.arange(0, TILES * BLOCK_R)
+            tail_rows = prog_start + n_tiles * BLOCK_R + tail
+            end = tl.minimum(padded_rows, prog_start + TILES * BLOCK_R)
+            tl.store(
+                valid_ptr + req.to(tl.int64) * padded_rows + tail_rows,
+                tl.zeros((TILES * BLOCK_R,), tl.int32),
+                mask=tail_rows < end,
+            )
+    else:
+        for ti in range(0, n_tiles):
+            start = prog_start + ti * BLOCK_R
+            rows = start + tl.arange(0, BLOCK_R)
+            if PAGED:
+                _prepare_indexer_cache_tile_paged(
+                    cache_ptr, block_table_ptr, prepared_ptr, valid_ptr,
+                    req, start, seq_k, padded_rows, block_table_cols,
+                    stride_page, stride_region, stride_dim, stride_table_row, stride_table_col,
+                    SUMMARIES_PER_PAGE=SUMMARIES_PER_PAGE, PROXY_DIM=PROXY_DIM,
+                    HAS_CACHE=HAS_CACHE, BLOCK_R=BLOCK_R, BLOCK_D=BLOCK_D,
+                    I64=I64,
+                )
+            else:
+                _prepare_indexer_cache_tile(
+                    cache_ptr, block_table_ptr, prepared_ptr, valid_ptr,
+                    req, rows, seq_k, padded_rows, block_table_cols,
+                    stride_page, stride_region, stride_dim, stride_table_row, stride_table_col,
+                    SUMMARIES_PER_PAGE=SUMMARIES_PER_PAGE, PROXY_DIM=PROXY_DIM,
+                    HAS_CACHE=HAS_CACHE, BLOCK_D=BLOCK_D,
+                )
 
 
 @triton.jit
@@ -897,72 +1158,6 @@ def _indexer_logits_kernel_v2(
             )
 
 
-def _capture_event_barrier() -> None:
-    """Explicit device-side barrier for ACL-graph capture.
-
-    22_dev_step5 移植（2026-11-12，炸点⑤修复）：exp_dev 验证件原样移植。
-    910B2C scheduler 会重叠同 stream 背靠背任务（eager 被 host sync 掩蔽；
-    graph replay 无任何依赖），host synchronize 无法录进 ACL 图。record+wait
-    一对事件：capture 期转成 EVENT_RECORD/EVENT_WAIT 图节点，replay 时保持
-    生产者→消费者依赖。门 VLLM_STEP5_CAPTURE_STAGE_EVENT（默认开）。
-    """
-    if os.environ.get("VLLM_STEP5_CAPTURE_STAGE_EVENT", "1") != "1":
-        return
-    ev = torch.npu.Event()
-    ev.record()
-    torch.npu.current_stream().wait_event(ev)
-
-
-_host_sync_graph_runtime_warned = False
-
-
-def _warn_host_sync_in_graph_runtime() -> None:
-    """One-shot detector for the hardening below (blue 1792727000 item b)."""
-    global _host_sync_graph_runtime_warned
-    if _host_sync_graph_runtime_warned:
-        return
-    _host_sync_graph_runtime_warned = True
-    logging.getLogger(__name__).warning(
-        "_sync_host_ordering: hard torch.npu.synchronize() executed while "
-        "cudagraph_runtime_mode is not NONE and not capturing (host-executed "
-        "split-out segment). If this site enters graph replay the sync is "
-        "the 107027 family mine and must be reworked to an event barrier."
-    )
-
-
-def _sync_host_ordering() -> None:
-    """Host-side ordering between back-to-back kernel launches (910B2C
-    scheduler overlap workaround, see the call sites).
-
-    exp_dev 验证件原样移植（22_dev_step5 炸点⑤，2026-11-12）。三态：
-    - ACL graph capture: 录事件屏障进图（replay 依赖保持）；
-    - 图运行态下 host 执行段（PIECEWISE 拆分段）：硬设备同步；
-    - 纯 eager：硬同步（原始行为）。
-    """
-    try:
-        from vllm.forward_context import get_forward_context
-
-        fc = get_forward_context()
-    except Exception:
-        fc = None
-    if fc is not None and getattr(fc, "capturing", False):
-        _capture_event_barrier()
-        return
-    try:
-        from vllm.config import CUDAGraphMode
-
-        if fc is not None and fc.cudagraph_runtime_mode != CUDAGraphMode.NONE:
-            _warn_host_sync_in_graph_runtime()
-    except Exception:
-        pass
-    try:
-        if torch.npu.is_current_stream_capturing():
-            return
-    except Exception:
-        pass
-    torch.npu.synchronize()
-
-
 @triton.jit
 def _prepare_indexer_segments_scan(
     token_req_ptr,
@@ -1082,42 +1277,45 @@ def _prepare_indexer_segments_compact(
 
 
 @triton.jit
-def _indexer_logits_kernel(
-    index_q_ptr, mean_cache_ptr, weights_ptr, out_ptr, key_valid_ptr, token_req_ptr,
-    segments_ptr, counts_ptr, total_tokens, seq_k, padded_rows,
-    stride_req, stride_out_row, stride_out_col,
-    OUT_GROUP_GAP: tl.constexpr, SEGMENT_STRIDE: tl.constexpr,
+def _indexer_logits_seg_tile(
+    index_q_ptr, mean_cache_ptr, weights_ptr, out_ptr, key_valid_ptr,
+    cache_rows, q_start, q_end, keys, total_tokens,
+    stride_out_row, stride_out_col,
+    OUT_GROUP_GAP: tl.constexpr,
     BLOCK_M: tl.constexpr, BLOCK_H: tl.constexpr,
     BLOCK_K: tl.constexpr, BLOCK_D: tl.constexpr,
+    ZERO_ONLY: tl.constexpr,
 ):
-    """One Q-chunk/K-tile program traverses homogeneous request segments.
+    """One (Q chunk, K tile, request segment) tile with the SEG_ALIGNED store.
 
-    The same loops serve every request count. Full padded input loads feed
-    the CV pipeline; each output mask is a contiguous segment/tile boundary.
+    ``ZERO_ONLY``（11-20）：该请求这一块 region 全部无效（``key_valid == 0``）时，
+    原写法 ``tl.where(key_ok, scores, 0.0)`` 的整块输出恒为 0。此时跳过 64 KiB 的
+    ``prepared_cache`` load 和 ``[BLOCK_M,BLOCK_D] x [BLOCK_D,BLOCK_K]`` 的 dot，
+    只把 0 写下去 —— 与完整计算**逐位一致**（单卡对拍通过）。写 0 而不是完全不写，
+    是为了不依赖「下游 `_mask_logits_by_lengths_` 会覆盖 dead 列」这一跨文件不变量。
     """
     rows = tl.arange(0, BLOCK_M)
-    dims = tl.arange(0, BLOCK_D)
-    key_lanes = tl.arange(0, BLOCK_K)
     score_lanes = tl.arange(0, BLOCK_M // BLOCK_H)
-    num_k_blocks = tl.cdiv(seq_k, BLOCK_K)
-    chunk = tl.program_id(0) // num_k_blocks
-    keys = (tl.program_id(0) % num_k_blocks) * BLOCK_K + key_lanes
-    count = tl.load(counts_ptr + chunk)
-    segment_base = chunk * SEGMENT_STRIDE
-
-    for segment in range(0, count):
-        q_start = tl.load(segments_ptr + segment_base + segment)
-        q_end = tl.load(segments_ptr + segment_base + segment + 1)
-        req = tl.load(token_req_ptr + (q_start % total_tokens).to(tl.int64) * stride_req)
-        cache_rows = req.to(tl.int64) * padded_rows + keys
-        k_tile = tl.load(
-            mean_cache_ptr + cache_rows[:, None] * BLOCK_D + dims[None, :],
-        )
-        k_transposed = tl.trans(k_tile)
-
+    if ZERO_ONLY:
         for q_local_start in range(0, q_end - q_start, BLOCK_M // BLOCK_H):
             q_group_start = q_start + q_local_start
-            score_ids = q_group_start + score_lanes
+            row_base = q_group_start.to(tl.int64) + (
+                q_group_start // total_tokens
+            ).to(tl.int64) * OUT_GROUP_GAP
+            tl.store(
+                out_ptr
+                + (row_base + score_lanes.to(tl.int64))[:, None] * stride_out_row
+                + keys[None, :].to(tl.int64) * stride_out_col,
+                tl.zeros((BLOCK_M // BLOCK_H, BLOCK_K), tl.float32),
+            )
+    else:
+        dims = tl.arange(0, BLOCK_D)
+        key_ok = tl.load(key_valid_ptr + cache_rows) != 0
+        k_transposed = tl.trans(
+            tl.load(mean_cache_ptr + cache_rows[:, None] * BLOCK_D + dims[None, :])
+        )
+        for q_local_start in range(0, q_end - q_start, BLOCK_M // BLOCK_H):
+            q_group_start = q_start + q_local_start
             flat_rows = q_group_start.to(tl.int64) * BLOCK_H + rows
             q = tl.load(
                 index_q_ptr + flat_rows[:, None] * BLOCK_D + dims[None, :],
@@ -1129,18 +1327,244 @@ def _indexer_logits_kernel(
                 * weights.reshape((BLOCK_M // BLOCK_H, BLOCK_H, 1)),
                 axis=1,
             )
-
-            key_ok = tl.load(key_valid_ptr + cache_rows) != 0
-            out_rows = (
-                score_ids.to(tl.int64)
-                + (score_ids // total_tokens).to(tl.int64) * OUT_GROUP_GAP
-            )
+            row_base = q_group_start.to(tl.int64) + (
+                q_group_start // total_tokens
+            ).to(tl.int64) * OUT_GROUP_GAP
             tl.store(
-                out_ptr + out_rows[:, None] * stride_out_row
+                out_ptr
+                + (row_base + score_lanes.to(tl.int64))[:, None] * stride_out_row
                 + keys[None, :].to(tl.int64) * stride_out_col,
                 tl.where(key_ok[None, :], scores, 0.0),
-                mask=(score_ids[:, None] < q_end) & (keys[None, :] < seq_k),
             )
+
+
+@triton.jit
+def _indexer_logits_kernel(
+    index_q_ptr, mean_cache_ptr, weights_ptr, out_ptr, key_valid_ptr, token_req_ptr,
+    segments_ptr, counts_ptr, total_tokens, seq_k, padded_rows,
+    stride_req, stride_out_row, stride_out_col,
+    OUT_GROUP_GAP: tl.constexpr, SEGMENT_STRIDE: tl.constexpr,
+    BLOCK_M: tl.constexpr, BLOCK_H: tl.constexpr,
+    BLOCK_K: tl.constexpr, BLOCK_D: tl.constexpr,
+    CLAMP_ROWS: tl.constexpr,
+    SEG_ALIGNED: tl.constexpr,
+    SUMMARIES_PER_PAGE: tl.constexpr,
+    SKIP_DEAD_K: tl.constexpr,
+    bound_lens_ptr=None, BOUND_SKIP: tl.constexpr = 0, PAGE_TOKENS: tl.constexpr = 0,
+):
+    """One Q-chunk/K-tile program traverses homogeneous request segments.
+
+    The same loops serve every request count. Full padded input loads feed
+    the CV pipeline; each output mask is a contiguous segment/tile boundary.
+
+    ``SEG_ALIGNED``（S5，从 60ms 树移植）表示每个 segment 都是 tile 高度的整数倍
+    （decode/verify 上一段 Q tile 只有一行 score），且 K tile 完全落在 ``seq_k``
+    内。这时 store 的行索引是仿射的、不再需要 mask —— 必须做成 **编译期** 常量：
+    运行期 ``if`` 会被 triton-ascend if-convert，两个 store 都执行，带 mask 的
+    那个仍然主导（60ms 树实测 aiv_mte3 0.94、822us/call 完全没有变化）。
+    """
+    rows = tl.arange(0, BLOCK_M)
+    dims = tl.arange(0, BLOCK_D)
+    key_lanes = tl.arange(0, BLOCK_K)
+    score_lanes = tl.arange(0, BLOCK_M // BLOCK_H)
+    num_k_blocks = tl.cdiv(seq_k, BLOCK_K)
+    chunk = tl.program_id(0) // num_k_blocks
+    tile_key_start = (tl.program_id(0) % num_k_blocks) * BLOCK_K
+    keys = tile_key_start + key_lanes
+    count = tl.load(counts_ptr + chunk)
+    segment_base = chunk * SEGMENT_STRIDE
+
+    for segment in range(0, count):
+        q_start = tl.load(segments_ptr + segment_base + segment)
+        q_end = tl.load(segments_ptr + segment_base + segment + 1)
+        req = tl.load(token_req_ptr + (q_start % total_tokens).to(tl.int64) * stride_req)
+        cache_rows = req.to(tl.int64) * padded_rows + keys
+
+        if SEG_ALIGNED:
+            # S5：每个 tile 都是满的（一行 score / 整个 K tile 在 seq_k 内），
+            # 行索引仿射 ⇒ 无 mask 的连续 store（tile 体见 `_indexer_logits_seg_tile`）。
+            if SKIP_DEAD_K:
+                # dead K tile 早退（11-20，与 `_prepare_indexer_cache` 的
+                # SKIP_DEAD 同款）：一个 K tile 跨 BLOCK_K/SUMMARIES_PER_PAGE 个页，
+                # 每页只看第一行。判据必须是**标量**——`tl.sum(key_ok) > 0` 的
+                # 128 lane 归约在 910B 上同形状实测 49.1us vs 37.7us/call。
+                if BOUND_SKIP:
+                    # 11-30：与 prep 同款的 device 侧可见上界。tile 起点 >= bound
+                    # ⇒ 整 tile 的列都 >= lengths（下游 causal mask 覆盖），
+                    # 省掉 8 次 key_valid 标量探测；tile < bound 时首行必然可见，
+                    # 直接走 full body（key_ok 仍逐行生效）。
+                    seq_len = tl.load(bound_lens_ptr + req.to(tl.int64)).to(tl.int32)
+                    bound = tl.minimum(
+                        seq_k,
+                        ((seq_len + PAGE_TOKENS - 1) // PAGE_TOKENS)
+                        * SUMMARIES_PER_PAGE,
+                    )
+                    live = (tile_key_start < bound).to(tl.int32)
+                else:
+                    row0 = req.to(tl.int64) * padded_rows + tile_key_start
+                    live = 0
+                    for page_off in tl.static_range(BLOCK_K // SUMMARIES_PER_PAGE):
+                        live = live | (
+                            tl.load(key_valid_ptr + row0 + page_off * SUMMARIES_PER_PAGE) != 0
+                        ).to(tl.int32)
+                if live > 0:
+                    _indexer_logits_seg_tile(
+                        index_q_ptr, mean_cache_ptr, weights_ptr, out_ptr, key_valid_ptr,
+                        cache_rows, q_start, q_end, keys, total_tokens,
+                        stride_out_row, stride_out_col,
+                        OUT_GROUP_GAP=OUT_GROUP_GAP, BLOCK_M=BLOCK_M, BLOCK_H=BLOCK_H,
+                        BLOCK_K=BLOCK_K, BLOCK_D=BLOCK_D, ZERO_ONLY=False,
+                    )
+                else:
+                    _indexer_logits_seg_tile(
+                        index_q_ptr, mean_cache_ptr, weights_ptr, out_ptr, key_valid_ptr,
+                        cache_rows, q_start, q_end, keys, total_tokens,
+                        stride_out_row, stride_out_col,
+                        OUT_GROUP_GAP=OUT_GROUP_GAP, BLOCK_M=BLOCK_M, BLOCK_H=BLOCK_H,
+                        BLOCK_K=BLOCK_K, BLOCK_D=BLOCK_D, ZERO_ONLY=True,
+                    )
+            else:
+                _indexer_logits_seg_tile(
+                    index_q_ptr, mean_cache_ptr, weights_ptr, out_ptr, key_valid_ptr,
+                    cache_rows, q_start, q_end, keys, total_tokens,
+                    stride_out_row, stride_out_col,
+                    OUT_GROUP_GAP=OUT_GROUP_GAP, BLOCK_M=BLOCK_M, BLOCK_H=BLOCK_H,
+                    BLOCK_K=BLOCK_K, BLOCK_D=BLOCK_D, ZERO_ONLY=False,
+                )
+        else:
+            # ``key_ok`` depends only on the K tile, not on the Q rows: hoist it out
+            # of the Q loop (S5，同 60ms 树)。
+            key_ok = tl.load(key_valid_ptr + cache_rows) != 0
+            k_transposed = tl.trans(
+                tl.load(mean_cache_ptr + cache_rows[:, None] * BLOCK_D + dims[None, :])
+            )
+
+            for q_local_start in range(0, q_end - q_start, BLOCK_M // BLOCK_H):
+                q_group_start = q_start + q_local_start
+                score_ids = q_group_start + score_lanes
+                flat_rows = q_group_start.to(tl.int64) * BLOCK_H + rows
+                q = tl.load(
+                    index_q_ptr + flat_rows[:, None] * BLOCK_D + dims[None, :],
+                ).to(tl.bfloat16)
+                weights = tl.load(weights_ptr + flat_rows).to(tl.float32)
+                dots = tl.dot(q, k_transposed, out_dtype=tl.float32)
+                scores = tl.sum(
+                    tl.maximum(dots.reshape((BLOCK_M // BLOCK_H, BLOCK_H, BLOCK_K)), 0.0, propagate_nan=tl.PropagateNan.ALL)
+                    * weights.reshape((BLOCK_M // BLOCK_H, BLOCK_H, 1)),
+                    axis=1,
+                )
+
+                if CLAMP_ROWS:
+                    # S1（10-22 修复）：mask-off lane 的地址必须落在缓冲区内（910B2C
+                    # 图回放可能丢 store mask → MTE invalid GM）。仅在 decode/verify
+                    # （图捕获路径）启用；prefill 走原始写法，因为该改写会打断这个
+                    # kernel 的批量 store 路径（实测 bs16 prefill 14360→6164 TPS，−57%）。
+                    safe_ids = tl.where(score_ids < q_end, score_ids, 0)
+                    safe_keys = tl.where(keys < seq_k, keys, 0)
+                    out_rows = (
+                        safe_ids.to(tl.int64)
+                        + (safe_ids // total_tokens).to(tl.int64) * OUT_GROUP_GAP
+                    )
+                    tl.store(
+                        out_ptr + out_rows[:, None] * stride_out_row
+                        + safe_keys[None, :].to(tl.int64) * stride_out_col,
+                        tl.where(key_ok[None, :], scores, 0.0),
+                        mask=(score_ids[:, None] < q_end) & (keys[None, :] < seq_k),
+                    )
+                else:
+                    out_rows = (
+                        score_ids.to(tl.int64)
+                        + (score_ids // total_tokens).to(tl.int64) * OUT_GROUP_GAP
+                    )
+                    tl.store(
+                        out_ptr + out_rows[:, None] * stride_out_row
+                        + keys[None, :].to(tl.int64) * stride_out_col,
+                        tl.where(key_ok[None, :], scores, 0.0),
+                        mask=(score_ids[:, None] < q_end) & (keys[None, :] < seq_k),
+                    )
+
+
+_CAPTURE_BARRIER_EVENT_KEEPALIVE: list = []
+"""capture 期创建的 Event 必须活到图被销毁为止。
+
+`torch.npu.Event()` 是 host 对象，`record()/wait_event()` 被 capture 成图内的
+EVENT_RECORD/EVENT_WAIT task；函数返回后局部变量被 GC，event 被销毁/进入
+LazyDestroy，而图里还引用着这个 event。回放时 wait 等一个不会再被 record 的
+event → **stream 上任务永不完成**（11-17 实测：PP0/PP1 卡在 stream/event
+synchronize，AICore 0%，plog `JudgeHeadTailPos head=4 tail=4` 不动）。
+保活代价 = 每次 capture 每层 ~10 个 event，可忽略。
+"""
+
+
+def _capture_event_barrier() -> None:
+    """S1（从 tzg graph 修复线移植）：ACLGraph capture 期把 producer→consumer
+    依赖录成 EVENT_RECORD/EVENT_WAIT（host synchronize 无法录进图）。
+
+    910B2C 会把同流 back-to-back task 重叠；eager 时有 host sync 掩盖，
+    图 replay 没有，所以必须显式录一条图内依赖边，否则 consumer 会读到
+    未写好的 metadata/ids（表现为 trap 或挂死）。VLLM_STEP5_CAPTURE_STAGE_EVENT=0
+    仅用于实验关闭。
+    """
+    if os.environ.get("VLLM_STEP5_CAPTURE_STAGE_EVENT", "1") != "1":
+        return
+    ev = torch.npu.Event()
+    _CAPTURE_BARRIER_EVENT_KEEPALIVE.append(ev)  # 保活（见上方说明）
+    ev.record()
+    torch.npu.current_stream().wait_event(ev)
+
+
+def _sync_host_ordering() -> None:
+    """S1：host 侧 producer→consumer 排序（910B2C 同流任务可并发）。
+
+    capture 期用 event barrier 录进图；带图 runtime 的 host-executed 段直接
+    return（sync 会报 107027）。
+    纯 eager（cudagraph_runtime_mode NONE）默认 **不 sync**：团队基线
+    （无这些修复点）在 eager 下一直正确运行，而每次 hard sync 都会打断
+    910B2C cube/vector 跨引擎重叠 —— 实测 bs16 prefill 14376→6164 TPS
+    （−57%，每层命中 6 次 × 28 层 × 16 chunk ≈ 2700 次设备同步）。
+    需要 eager 正确性兜底时设 VLLM_STEP5_EAGER_HOST_SYNC=1 恢复旧 hard sync。
+    """
+    try:
+        from vllm.config import CUDAGraphMode
+        from vllm.forward_context import get_forward_context
+
+        fc = get_forward_context()
+        if getattr(fc, "capturing", False):
+            _capture_event_barrier()
+            return
+        if fc.cudagraph_runtime_mode != CUDAGraphMode.NONE:
+            return
+    except Exception:
+        pass
+    if os.environ.get("VLLM_STEP5_EAGER_HOST_SYNC", "0") == "1":
+        torch.npu.synchronize()
+
+
+# 11-26: ``F.pad`` lowers to aclnn ``ConstantPadNd`` = MemSet + PadV3, which on
+# 910B costs ~20-55us even for a 6 KiB row pad (measured: 14.7 + 29.8 + 5.5 +
+# 3.8us per DSA layer in the pre-indexer path). The pad tail is always zeros
+# and only ever read as garbage that the scoring kernel masks away, so keep one
+# zeroed buffer per shape and copy just the payload: one ~3us copy instead of
+# the MemSet+PadV3 pair. Bit-identical (the tail stays zero). Large batches
+# (prefill) keep ``F.pad`` so the per-shape cache cannot grow with live shapes.
+_PAD_ROW_BUF: dict = {}
+
+
+def _pad_tail_zero_buffer(src2d: torch.Tensor, pad_rows: int) -> torch.Tensor:
+    if pad_rows <= 0:
+        return src2d
+    n = int(src2d.shape[0])
+    if n > 256 or os.environ.get("VLLM_STEP5_PAD_ZERO_BUF", "1") == "0":
+        return torch.nn.functional.pad(src2d, (0, 0, 0, pad_rows))
+    key = (n, int(src2d.shape[1]), pad_rows, src2d.dtype, src2d.device)
+    buf = _PAD_ROW_BUF.get(key)
+    if buf is None:
+        buf = torch.zeros(
+            (n + pad_rows, int(src2d.shape[1])), dtype=src2d.dtype, device=src2d.device
+        )
+        _PAD_ROW_BUF[key] = buf
+    buf[:n].copy_(src2d)
+    return buf
 
 
 def indexer_logits_paged(
@@ -1154,6 +1578,10 @@ def indexer_logits_paged(
     out_q_stride: int | None = None,
     summaries_per_page: int,
     block_k: int = 128,
+    clamp_rows: bool = False,
+    seg_rows: int | None = None,
+    kv_lengths: torch.Tensor | None = None,
+    page_tokens: int = 0,
 ) -> torch.Tensor:
     """Score Q[T,G,H,D] against paged bf16 summaries, with signed weights[T,G,H].
 
@@ -1184,21 +1612,50 @@ def indexer_logits_paged(
         raise ValueError("block_k must be a positive power of two")
     if summaries_per_page <= 0:
         raise ValueError("summaries_per_page must be positive")
-    block_m = 64
     block_h = triton.next_power_of_2(heads_per_group)
-    block_m = max(block_m, block_h)
+    # S5：decode/verify 的 batch 很小（groups×rows 最多几十行），64 行 tile 里
+    # 三/四以上是 padding，且 store 的行索引数据相关 ⇒ 910B 下降级成逐元素标量
+    # store。对这么小的 batch 直接用一行的 tile（rows_per_tile == 1），store
+    # 就只覆盖真实存在的行、永远仿射、不需要 mask。
+    if _INDEXER_SEG_ALIGNED and total_tokens * groups <= 128:
+        # 下限 16（不是 block_h）：910B 上 BLOCK_M=4 会让 score_lanes 变成
+        # size-1 张量，triton-ascend 对 size-1 张量的支持有问题（10-30 记录：
+        # BLOCK_ROWS=1 → tensor<1xi32> 直接 abort），而且实测服务内 capture
+        # 回放会挂死。BLOCK_M=16 时 rows_per_tile = 16/block_h = 4（TP4 后
+        # heads=4），正好等于 MTP verify 每请求的 1+K 行 ⇒ 依然 tile 对齐。
+        block_m = max(block_h, 16)
+    else:
+        block_m = max(64, block_h)
+    rows_per_tile = block_m // block_h
     block_d = max(16, triton.next_power_of_2(proxy_dim))
     block_k = max(16, block_k)
     num_requests = int(block_table.shape[0])
+    # 11-30 BOUND_SKIP：每请求一个 seq_len（与 block_table 行同序）。
+    kv_lengths = None if kv_lengths is None else kv_lengths[:num_requests]
     properties = triton.runtime.driver.active.utils.get_device_properties("npu")
     compute_heads = block_h
     compute_dim = block_d
     block_k = min(block_k, max(16, triton.next_power_of_2(seq_k)))
+    # 一个 segment 是一个请求的连续若干行。当每个被 store 的 tile 都是满的
+    # （单行 tile，或调用方保证每个请求贡献 rows_per_tile 的整数倍行 —— MTP
+    # verify 路径 1+K 行）且 K tile 不满出 seq_k 时，store 可以完全丢掉 mask。
+    # 必须在 block_k 定稿之后判断，才能与实际使用的 tiling 一致。
+    seg_aligned = (
+        _INDEXER_SEG_STORE
+        and (
+            rows_per_tile == 1
+            or (seg_rows is not None and int(seg_rows) % rows_per_tile == 0)
+        )
+        and out_q_stride == total_tokens
+        and seq_k % block_k == 0
+    )
     num_k_blocks = triton.cdiv(seq_k, block_k)
     num_q_tiles = triton.cdiv(total_tokens * groups * compute_heads, block_m)
     num_cores = properties["num_aicore"]
     q_chunks = min(num_cores // math.gcd(num_cores, num_k_blocks), num_q_tiles)
     chunk_rows = triton.cdiv(num_q_tiles, q_chunks) * (block_m // compute_heads)
+    if _CHUNK_ROWS_BUCKET:
+        chunk_rows = _bucket_chunk_rows(chunk_rows, block_m // compute_heads)
     q_chunks = triton.cdiv(total_tokens * groups, chunk_rows)
     grid = (num_k_blocks * q_chunks,)
     if not get_current_hardware_profile().supports(HardwareCapability.STEP5_FP8_QUERY):
@@ -1221,10 +1678,15 @@ def indexer_logits_paged(
             weights = torch.nn.functional.pad(weights, (0, compute_heads - heads_per_group))
         extra_rows = block_m - compute_heads
         if extra_rows:
-            index_q = torch.nn.functional.pad(
-                index_q.reshape(-1, compute_dim), (0, 0, 0, extra_rows),
+            # 11-26: the kernel over-reads up to BLOCK_H rows past the last
+            # token, so the tail rows must exist and be zero; they never carry
+            # real data. Copy into a zeroed buffer instead of ConstantPadNd.
+            index_q = _pad_tail_zero_buffer(
+                index_q.reshape(-1, compute_dim), extra_rows
             )
-            weights = torch.nn.functional.pad(weights.reshape(-1), (0, extra_rows))
+            weights = _pad_tail_zero_buffer(
+                weights.reshape(-1, 1), extra_rows
+            ).reshape(-1)
     else:
         # 950 (upstream): uint8 byte-view padding, verbatim.
         if compute_heads != heads_per_group or compute_dim != proxy_dim:
@@ -1255,20 +1717,105 @@ def indexer_logits_paged(
         if not get_current_hardware_profile().supports(HardwareCapability.STEP5_NATIVE_KERNELS)
         else 256
     )
-    _prepare_indexer_cache[(triton.cdiv(padded_rows, _PREP_BLOCK_R), num_requests)](
+    # S1: pads → prepare_cache 边界（910B2C 同流任务可并发）
+    _sync_host_ordering()
+    # 11-26: one program walks _PREP_TILES tiles -> grid shrinks by that factor.
+    # In-graph measurement (2 min decode, per-op avg): TILES=1 probe-scalar
+    # 177us / TILES=4 probe-vec 130us / TILES=8 probe-batch 156us.
+    _prep_tiles = max(1, int(os.environ.get("VLLM_STEP5_PREP_TILES", "4") or "1"))
+    # 11-28: decode-only prep variant.  The in-graph gain measured in the
+    # morning (189 -> 165 us/call, 6 calls/step => -0.15 ms/step/stage) needs
+    # **both** the page-major tile (PAGED) **and** TILES=16; TILES=16 alone
+    # with the legacy tile measured *worse* (217 us/call, prof1130).  Both
+    # change only the program partition / address math and stay bit-identical
+    # (val_prep_min.py).  Gate on the decode/verify small batch so prefill keeps
+    # the TILES=4 parallel grid.
+    _decode_small = total_tokens <= 32
+    # Default on since 11-30 (in-graph: prep 1.121 -> 0.962 ms/step/stage at
+    # pp2, prof1130b vs prof1128c; PAGED+TILES=16 only pays off together).
+    # Env VLLM_STEP5_PREP_TILES_DECODE=0 / ..._PAGED_DECODE=0 revert.
+    _prep_tiles_decode = os.environ.get("VLLM_STEP5_PREP_TILES_DECODE", "16")
+    if _prep_tiles_decode not in ("", "0") and _decode_small:
+        _prep_tiles = max(1, int(_prep_tiles_decode))
+    _prep_paged_decode = os.environ.get("VLLM_STEP5_PREP_PAGED_DECODE", "1") == "1"
+    # 11-30：device-side 可见 region 上界（跳过 dead tile 扫描，见 kernel
+    # docstring 的 BOUND_SKIP）。`kv_lengths` 只有 decode/verify 传；prefill 传
+    # None 保持原路径。11-30 定版默认开：in-graph prep 160.6→29.1us/次（6 次/步
+    # ⇒ -0.79ms/步/段），ITL 同机对照 68.96→65.46/66.10ms 中位；env=0 回退。
+    _prep_bound_env = os.environ.get("VLLM_STEP5_PREP_BOUND", "1") == "1"
+    _lanes = _PREP_BLOCK_R // int(summaries_per_page)
+    _lanes_pow2 = _lanes > 0 and (_lanes & (_lanes - 1)) == 0
+    _tiles_pow2 = (_prep_tiles & (_prep_tiles - 1)) == 0
+    _bound_skip = (
+        _prep_bound_env
+        and kv_lengths is not None
+        and int(page_tokens) > 0
+        and _INDEXER_PREP_SKIP
+        and _tiles_pow2
+        and 0 < _PREP_BLOCK_R * _prep_tiles <= 4096
+    )
+    if _bound_skip and int(kv_lengths.shape[0]) < num_requests:
+        raise ValueError(
+            "VLLM_STEP5_PREP_BOUND needs one seq_len per block_table row: "
+            f"lens={tuple(kv_lengths.shape)} requests={num_requests}"
+        )
+    if os.environ.get("VLLM_STEP5_PREP_TRACE", "0") == "1":
+        _key = (
+            total_tokens, groups, _prep_tiles, int(_prep_paged_decode),
+            int(_bound_skip),
+        )
+        if _key not in _PREP_TRACE_SEEN:
+            _PREP_TRACE_SEEN.add(_key)
+            print(
+                f"[prep-trace] tokens={total_tokens} groups={groups} "
+                f"tiles={_prep_tiles} paged={int(_prep_paged_decode)} "
+                f"bound={int(_bound_skip)} seq_k={seq_k} "
+                f"reqs={num_requests} bt={tuple(block_table.shape)}",
+                flush=True,
+            )
+    _mode = os.environ.get("VLLM_STEP5_PREP_PROBE", "tile")
+    if _mode == "batch" and _lanes_pow2 and _tiles_pow2:
+        _probe_mode = 2
+    elif _mode != "scalar" and _lanes_pow2:
+        _probe_mode = 1
+    else:
+        _probe_mode = 0
+    # 11-28: page-major tile (page id only in the static loop's scalar) removes
+    # the per-lane int64 address math of the legacy tile. 见
+    # `_prepare_indexer_cache_tile_paged`. Global env default 0; the decode-only
+    # override below has been default-on since 11-30.
+    _paged = 1 if os.environ.get("VLLM_STEP5_PREP_PAGED", "0") == "1" else 0
+    if _prep_paged_decode and _decode_small:
+        # decode-only page-major tile; prefill keeps the legacy tile (the
+        # page-major variant is unmeasured there and the prefill gate is sacred)
+        _paged = 1
+    _i64_env = os.environ.get("VLLM_STEP5_PREP_I64", "")
+    if _i64_env in ("0", "1"):
+        _prep_i64 = int(_i64_env)
+    else:
+        _elem_bound = max(
+            int(mean_cache.numel()),
+            int(prepared_cache.numel()),
+            int(key_valid.numel()),
+        )
+        _prep_i64 = 0 if _elem_bound < 2**31 else 1
+    _prepare_indexer_cache[
+        (triton.cdiv(padded_rows, _PREP_BLOCK_R * _prep_tiles), num_requests)
+    ](
         mean_cache, block_table, prepared_cache, key_valid,
         seq_k, padded_rows, int(block_table.shape[1]),
         mean_cache.stride(0), mean_cache.stride(1), mean_cache.stride(3),
         block_table.stride(0), block_table.stride(1),
         SUMMARIES_PER_PAGE=int(summaries_per_page), PROXY_DIM=proxy_dim,
         HAS_CACHE=mean_cache.shape[0] > 0, BLOCK_R=_PREP_BLOCK_R, BLOCK_D=block_d,
+        SKIP_DEAD=_INDEXER_PREP_SKIP, TILES=_prep_tiles, PROBE_MODE=_probe_mode,
+        PAGED=_paged, I64=_prep_i64,
+        seq_lens_ptr=(kv_lengths if _bound_skip else key_valid),
+        BOUND_SKIP=int(_bound_skip), PAGE_TOKENS=int(page_tokens or 0),
         compile_mode = "simd",
     )
-    # 22_dev_step5 炸点⑤（2026-11-12）：910B 同 stream 连续内核会被调度器重叠，
-    # _prepare_indexer_cache 写 prepared_cache/key_valid，消费者 _indexer_logits_kernel
-    # 读取——无屏障时 graph replay 期竞态读垃圾地址（MTE fault 507011，bs16 图首发）。
-    if _is_910b():
-        _sync_host_ordering()  # 910B2C: prepared_cache/key_valid hand-off
+    # S1: prepare_cache → segments hand-off（910B2C same-stream overlap）
+    _sync_host_ordering()
     segment_stride = triton.next_power_of_2(chunk_rows + 1)
     segments = torch.empty((q_chunks, segment_stride), device=index_q.device, dtype=torch.int32)
     segment_counts = torch.empty((q_chunks,), device=index_q.device, dtype=torch.int32)
@@ -1292,6 +1839,19 @@ def indexer_logits_paged(
         )
         part_rows = triton.cdiv(chunk_rows + 1, parts)
         part_cap = triton.next_power_of_2(part_rows + 1)
+        if _SCAN_TRACE:
+            _trace_key = (
+                groups, chunk_rows, parts, part_rows, part_cap,
+                min(512, part_cap),
+            )
+            if _trace_key not in _SCAN_TRACE_SEEN:
+                _SCAN_TRACE_SEEN.add(_trace_key)
+                print(
+                    f"[scan-trace] groups={groups} chunk_rows={chunk_rows} "
+                    f"parts={parts} part_rows={part_rows} part_cap={part_cap} "
+                    f"tokens={total_tokens} seq_k={seq_k} q_chunks={q_chunks}",
+                    flush=True,
+                )
         seg_tmp = torch.empty(
             (q_chunks * parts * part_cap,), device=index_q.device, dtype=torch.int32
         )
@@ -1319,20 +1879,54 @@ def indexer_logits_paged(
             GROUPS=groups, CHUNK_ROWS=chunk_rows, SEGMENT_STRIDE=segment_stride, BLOCK_SCAN=min(512, segment_stride),
             A2=a2,
         )
-    # 22_dev_step5 炸点⑤（2026-11-12）：910B 同 stream 连续内核会被调度器重叠，
-    # segments/segment_counts 写方（scan/compact 或串行版）与消费者 _indexer_logits_kernel
-    # 读取——无屏障时 graph replay 期竞态读垃圾地址（MTE fault 507011）。
-    if _is_910b():
-        _sync_host_ordering()  # 910B2C: segments/counts hand-off
+    # S1: segments/counts → logits hand-off（910B2C same-stream overlap）
+    _sync_host_ordering()
+    # IDX-V2（VLLM_STEP5_IDX_V2=1，默认 0）：vectorized head reduce，见
+    # _indexer_logits_kernel_v2 的 docstring。
     _idx_kernel = _indexer_logits_kernel_v2 if _IDX_V2 else _indexer_logits_kernel
+    _idx_skip_dead = bool(
+        _INDEXER_LOGITS_SKIP
+        and seg_aligned
+        and block_k >= int(summaries_per_page)
+        and block_k % int(summaries_per_page) == 0
+    )
+    # 11-30：consumer 侧的 dead K tile 也用 device 上界判定（同 prep 的 BOUND_SKIP），
+    # 省掉每个 tile 每段 8 次 key_valid 标量探测。v2 内核不接受这两个参数（默认关）。
+    # 与 prep 的上界解耦：只要求每请求 seq_len。11-30 定版默认开（in-graph
+    # logits 34.8→23.9us/次，0.209→0.143ms/步/段；ITL 中性，65.94 vs 66.14 噪声内）；
+    # env=0 回退逐 tile key_valid 探测。
+    _logits_bound_env = os.environ.get("VLLM_STEP5_LOGITS_BOUND", "1") == "1"
+    _idx_bound = bool(
+        _logits_bound_env
+        and _idx_skip_dead
+        and not _IDX_V2
+        and kv_lengths is not None
+        and int(page_tokens) > 0
+    )
+    _idx_bound_args = (
+        {}
+        if _IDX_V2
+        else {
+            "bound_lens_ptr": (kv_lengths if _idx_bound else key_valid),
+            "BOUND_SKIP": int(_idx_bound),
+            "PAGE_TOKENS": int(page_tokens or 0),
+        }
+    )
     _idx_kernel[grid](
         index_q, prepared_cache, weights, out, key_valid, token_to_req,
         segments, segment_counts, total_tokens, seq_k, padded_rows,
         token_to_req.stride(0), out.stride(0), out.stride(1),
         OUT_GROUP_GAP=out_q_stride - total_tokens, SEGMENT_STRIDE=segment_stride,
         BLOCK_M=block_m, BLOCK_H=compute_heads, BLOCK_K=block_k, BLOCK_D=block_d,
+        CLAMP_ROWS=bool(clamp_rows),
+        SEG_ALIGNED=bool(seg_aligned),
+        SUMMARIES_PER_PAGE=int(summaries_per_page),
+        # dead K tile 早退（11-20）：只在 SEG_ALIGNED（decode/verify 图路径）下开，
+        # 且要求一个 K tile 至少整页对齐（每页探一行才有意义）。
+        SKIP_DEAD_K=_idx_skip_dead,
         enable_auto_bind_sub_block=False,
         multibuffer=False,
+        **_idx_bound_args,
     )
     return out
 
@@ -2673,7 +3267,19 @@ DECODE_PHYS_SHIFT = tl.constexpr(32)
 
 # Fused causal mask threshold. Below this the generic torch chain is cheaper
 # (launch dominates); the prefill matrix (16384 x 2047 fp32) is ~16x above it.
-_MASK_FUSE_MIN_ELEMS = 1 << 20
+#
+# 11-26: decode/verify is *below* the old 1<<20 gate (16 rows x 16384 cols
+# fp32 = 262144 elems) and therefore ran the eager chain
+# ``aclnnArange -> Cast -> aclnnGeTensor -> InplaceMaskedFillScalar`` =
+# 55.5us per DSA layer (5.9 calls/step x 4 stage = 1.3ms of ITL). The fused
+# single-pass kernel is bit-identical (same ``tl.where(col < length)`` write)
+# and costs one launch over the same 1 MiB, so the gate is lowered to cover
+# decode. Set ``VLLM_STEP5_MASK_FUSE_MIN_ELEMS=1048576`` for the old behaviour.
+_PREP_TRACE_SEEN: set = set()
+
+_MASK_FUSE_MIN_ELEMS = int(
+    os.environ.get("VLLM_STEP5_MASK_FUSE_MIN_ELEMS", str(1 << 16)) or (1 << 16)
+)
 
 
 @triton.jit
@@ -2735,22 +3341,65 @@ def _mask_logits_by_lengths_(logits, lengths, sentinel) -> None:
     )
 
 
-# [22_dev_step5 2026-11-12] Pre-allocated 0-d threshold scalar (see
-# topk_select_new): per-call torch.tensor(device=...) is an H2D opapi copy
-# that aborts ACL graph capture (RT 107027).  One buffer per device.
-# (Constants lifted from topk_select_new locals so the helper can see them.)
-_SENTINEL = -1e30
-_SENTINEL_THRESHOLD = -1e29
-_SENTINEL_THRESHOLD_BUFFERS: dict[torch.device, torch.Tensor] = {}
+@triton.jit
+def _reascend_topk_kernel(
+    indices_ptr, values_ptr, out_ptr,
+    k, topk, sentinel_thr,
+    stride_idx_row, stride_val_row, stride_out_row,
+    BLOCK_K: tl.constexpr, CHUNK: tl.constexpr,
+):
+    """Re-ascend the top-k region ids in one launch (11-20).
+
+    ``indices`` row entries are unique (``torch.topk`` never repeats a column),
+    so ``rank_i = #{j : id_j < id_i}`` is a permutation of ``[0, k)``; place
+    each pick at its rank instead of building the torch chain's bitmap
+    (ZerosLike -> ScatterElements -> Cumsum -> Gather -> Sub -> Full ->
+    ScatterElements -> Contiguous, ~10 aclnn tasks per DSA layer per step).
+    Invalid picks (score == sentinel, always the largest ids because masked
+    columns sit at the tail) carry ``-1`` into their rank and the ``[k, topk)``
+    tail stays ``-1`` — bit-identical to the torch chain.
+
+    The rank pass runs in ``[CHUNK, BLOCK_K]`` tiles: ``topk`` is 512 in
+    production, so a full ``BLOCK_K x BLOCK_K`` tile overflows the 192 KiB UB
+    (25.3 Mbit needed). One 1-D scatter store of ``k`` int32 is cheap; the
+    pathological case in S5 was a *2-D* masked store with data-dependent row
+    indices.
+    """
+    row = tl.program_id(0)
+    lanes = tl.arange(0, BLOCK_K)
+    live = lanes < k
+    idx_base = row.to(tl.int64) * stride_idx_row
+    val_base = row.to(tl.int64) * stride_val_row
+    out_base = row.to(tl.int64) * stride_out_row
+    ids = tl.load(indices_ptr + idx_base + lanes, mask=live, other=0).to(tl.int32)
+    vals = tl.load(values_ptr + val_base + lanes, mask=live, other=0.0).to(tl.float32)
+    valid = live & (vals > sentinel_thr)
+    rank = tl.zeros((BLOCK_K,), tl.int32)
+    for i0 in range(0, k, CHUNK):
+        ii = i0 + tl.arange(0, CHUNK)
+        here = tl.load(indices_ptr + idx_base + ii, mask=ii < k, other=0).to(tl.int32)
+        take = (ii < k)[:, None] & live[None, :]
+        rank += tl.sum(((here[:, None] < ids[None, :]) & take).to(tl.int32), axis=0)
+    tl.store(out_ptr + out_base + rank.to(tl.int64), tl.where(valid, ids, -1), mask=live)
+    tail = tl.arange(0, BLOCK_K)
+    tl.store(out_ptr + out_base + (k + tail).to(tl.int64), -1, mask=(k + tail) < topk)
 
 
-
-def _sentinel_threshold(device: torch.device) -> torch.Tensor:
-    buf = _SENTINEL_THRESHOLD_BUFFERS.get(device)
-    if buf is None:
-        buf = torch.full((), _SENTINEL_THRESHOLD, device=device)
-        _SENTINEL_THRESHOLD_BUFFERS[device] = buf
-    return buf
+def _reascend_topk(indices: torch.Tensor, values: torch.Tensor, topk: int,
+                   sentinel_thr: float) -> torch.Tensor:
+    """Fused re-ascend. ``indices``/``values`` may have different row strides
+    (a sliced top-k view is not contiguous), hence the separate strides."""
+    rows, k = indices.shape
+    out = torch.empty((rows, topk), dtype=torch.int32, device=indices.device)
+    if rows == 0 or topk == 0:
+        return out
+    block_k = triton.next_power_of_2(max(topk, k))
+    _reascend_topk_kernel[(rows,)](
+        indices, values, out, k, topk, sentinel_thr,
+        indices.stride(0), values.stride(0), out.stride(0),
+        BLOCK_K=block_k, CHUNK=16,
+    )
+    return out
 
 
 def topk_select_new(
@@ -2785,17 +3434,29 @@ def topk_select_new(
     # re-ascended below, which the downstream pack/copy path requires.
     k = min(topk, cols)
     values, indices = torch.topk(scores, k=k, dim=1, sorted=True)
+    if _TOPK_REASCEND_MODE == "1" and rows * k * k <= _REASCEND_MAX_WORK:
+        # 默认：re-ascend 走单 kernel 融合（见 `_reascend_topk_kernel`）。
+        # sentinel 阈值以 python float 传入，capture 期不需要 H2D，因此下面的
+        # `_capturing` 分支只服务于 torch 链（模式 0 / prefill）。
+        return _reascend_topk(indices, values, topk, SENTINEL_THRESHOLD)
     # 0-d tensor threshold instead of a python float: the latter hits a
     # pathological broadcast path on 910B / triton-ascend (values > -1e29
     # measured ~32ms, same class as extract_slice / torch.sort). A 0-d tensor
     # scalar runs at ~0.05ms and is bit-identical.
-    # [22_dev_step5 2026-11-12] The 0-d tensor must be pre-allocated, NOT
-    # created per call: ``torch.tensor(..., device=device)`` is a host->device
-    # opapi copy whose internal rtStreamSynchronize aborts ACL graph capture
-    # (RT 107027 "stream is captured", FULL_DECODE_ONLY decode-graph capture on
-    # the last stage).  Cache the device scalar at module level (bit-identical
-    # value/dtype); capture-safe because the buffer exists before capture.
-    valid = values > _sentinel_threshold(device)
+    #
+    # S1（从我们 60ms 树移植）：torch.tensor(..., device=device) 在 ACLGraph
+    # capture 期会触发同步 H2D 拷贝，报 107027（ACL stream synchronize failed）。
+    # capture 期改用 python float（常量折进图）；eager/replay 路径仍用 0-d 张量。
+    try:
+        from vllm.forward_context import get_forward_context
+
+        _capturing = bool(getattr(get_forward_context(), "capturing", False))
+    except Exception:
+        _capturing = False
+    if _capturing:
+        valid = values > SENTINEL_THRESHOLD
+    else:
+        valid = values > torch.tensor(SENTINEL_THRESHOLD, device=device)
 
     # Build sort key directly: valid ids as-is, invalid -> INT_MAX so they
     # sit at the tail; invalid entries are restored to -1 sentinels below.
@@ -2820,6 +3481,13 @@ def topk_select_new(
     # full ``gbsa_topk`` capacity. A bare ``ranked[:, 1:]`` view would make
     # every row read a shifted window of its neighbours' ids (and resize the
     # tensor to ``min(topk, cols)``), corrupting ids/counts for GBSA.
+    if _TOPK_REASCEND_MODE == "0":
+        # S1 图模式排查（11-17）：这段 re-ascend 用 scatter_ 实现，capture 进图
+        # 后是 KERNEL_AICPU 的 ScatterElements（每 DSA 层一条
+        # Cast→Greater→ScatterElements 三元组），而 60ms 树（图能跑）的图里
+        # AICPU 任务数为 0。默认仍走 re-ascend（GBSA 要求 id 升序），
+        # 设 0 仅用于定位图模式挂死。
+        return logical
     mask = torch.zeros((rows, cols), dtype=torch.bool, device=device)
     mask.scatter_(1, indices, True)
     rank = mask.cumsum(1, dtype=torch.int32).gather(1, indices)

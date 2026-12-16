@@ -1,0 +1,18 @@
+OK  China        want=Beijing      got=' Beijing.   Beijing is the political, cultural, and educational center of China.'
+OK  France       want=Paris        got=" Paris. Paris is the largest city in France and serves as the country's politica"
+OK  Japan        want=Tokyo        got=' Tokyo.   Tokyo is the seat of the Emperor of Japan and the Japanese government.'
+OK  Germany      want=Berlin       got=' Berlin. Berlin is the largest city in Germany by both area and population. Its '
+OK  Italy        want=Rome         got=" Rome. Rome is the largest city in Italy and serves as the country's political, "
+OK  Spain        want=Madrid       got=" Madrid. Madrid is the largest city in Spain and serves as the country's politic"
+OK  Russia       want=Moscow       got=' Moscow. Moscow is the largest city in Russia and is known for its rich history,'
+OK  Egypt        want=Cairo        got=' Cairo Cairo, Egypt. Cairo is the largest city in Egypt and the Arab world. It i'
+OK  Canada       want=Ottawa       got=' Ottawa. Ottawa is the fourth-largest city in Canada and the second-largest city'
+OK  Brazil       want=Brasilia     got=' Brasia. Brasilia is the capital of Brazil. Brasilia is the capital of Brazil. B'
+OK  India        want=New Delhi    got=' New Delhi Delhi. The capital of India is New Delhi. The capital of India is New'
+OK  Australia    want=Canberra     got=' Canberra.   Canberra is located in the Australian Capital Territory (ACT).   Ca'
+OK  Mexico       want=Mexico City  got=' Mexico City.   Mexico City is the largest city in Mexico.   Mexico City is the '
+OK  South Korea  want=Seoul        got=" Seoul. Seoul is the largest city in South Korea and serves as the country's pol"
+OK  Turkey       want=Ankara       got=' Ankara. Ankara is the capital of Turkey. Ankara is the capital of Turkey. Ankar'
+OK  Argentina    want=Buenos Aires got=' Buenos Aires Buenos Aires is the capital and largest city of Argentina. The cit'
+
+[check] n=16 16/16 contain expected capital

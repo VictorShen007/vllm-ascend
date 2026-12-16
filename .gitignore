@@ -40,3 +40,8 @@ scripts/benchmark/benchmark_result/
 scripts/benchmark/logs/
 scripts/benchmark/result/
 scripts/benchmark/__pycache__/
+
+# Step5 reproduction artifacts (scripts/step5_env.sh defaults)
+logs/
+benchmark_result_pd/
+.pp_partition
