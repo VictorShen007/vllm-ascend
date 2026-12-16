@@ -367,6 +367,117 @@ class AscendStep5DSAMetadataBuilder(
             self.step_tensor_cache[key] = tensor
         return tensor
 
+    def _validate_gbsa_inputs(
+        self,
+        *,
+        positions: torch.Tensor,
+        cu_seqlens_q: torch.Tensor,
+        seqused_kv: torch.Tensor,
+        counts: torch.Tensor,
+        max_query_len: int,
+        path: str,
+        graph_shape: bool,
+    ) -> None:
+        """DIAGNOSTIC (env ``VLLM_STEP5_GBSA_VALIDATE=1``): mirror the AICPU
+        ``GenericBlockSparseAttentionMetadata`` input checks on CPU copies.
+
+        The metadata op returns non-zero (-> AICPU exception 507018) on any
+        failed check, so logging the exact violating step pinpoints the crash.
+        """
+        import time
+
+        t0 = time.time()
+        try:
+            cu = cu_seqlens_q.to(torch.int64).detach().cpu().tolist()
+            kv = seqused_kv.to(torch.int32).detach().cpu().tolist()
+            cnt = counts.detach().cpu()
+            pos = positions.detach().cpu().to(torch.int64)
+            G, tokens = int(counts.shape[0]), int(counts.shape[1])
+            issues = []
+            batch = len(cu) - 1
+            if G != int(self.gbsa_num_kv_groups):
+                issues.append(f"G={G}!=kv_groups={self.gbsa_num_kv_groups}")
+            if tokens <= 0:
+                issues.append(f"tokens={tokens}<1")
+            if batch < 0:
+                issues.append(f"batch={batch}<0")
+            if len(kv) != batch:
+                issues.append(f"kvlen={len(kv)}!=batch={batch}")
+            if max_query_len <= 0:
+                issues.append(f"max_query_len={max_query_len}<=0")
+            if cu and cu[0] != 0:
+                issues.append(f"cu0={cu[0]}")
+            diffs = [cu[i + 1] - cu[i] for i in range(max(batch, 0))]
+            if any(c < 0 for c in cu):
+                issues.append("cu_neg")
+            if any(d < 0 for d in diffs):
+                issues.append("cu_nonmono")
+            if sum(diffs) != tokens:
+                issues.append(f"sumq={sum(diffs)}!=tokens={tokens}")
+            if diffs and max(diffs) > max_query_len:
+                issues.append(f"maxq={max(diffs)}>max_query_len={max_query_len}")
+            if kv and min(kv) < 0:
+                issues.append(f"kv_min={min(kv)}<0")
+            if cnt.numel():
+                cmin, cmax = int(cnt.min()), int(cnt.max())
+                if cmin < 0 or cmax > self.gbsa_topk + 1:
+                    issues.append(
+                        f"counts=[{cmin},{cmax}] outside [0,{self.gbsa_topk + 1}]"
+                    )
+            if pos.numel():
+                pmin, pmax = int(pos.min()), int(pos.max())
+                exp = (
+                    (pos.to(torch.int32) // self.gbsa_region_size)
+                    .clamp(max=self.gbsa_topk)
+                    + 1
+                )
+                if not torch.equal(exp.unsqueeze(0).expand(G, -1), cnt):
+                    issues.append("counts!=f(positions)")
+            else:
+                pmin = pmax = -1
+                issues.append("positions_empty")
+            # Mirror BuildSaTaskInfo: saTotalTaskNum = tokens * sparseHeadNum
+            # must fit MetadataType (int32) and block prefix too.
+            sa_total = tokens * G
+            if sa_total > 2**31 - 1:
+                issues.append(f"saTotalTaskNum={sa_total}>int32")
+            if int(cnt.sum()) + sa_total > 2**31 - 1:
+                issues.append("blockPrefix>int32")
+            if batch <= 8:
+                qsum = str(diffs)
+            else:
+                qsum = (
+                    f"n={batch} min={min(diffs) if diffs else 0} "
+                    f"max={max(diffs) if diffs else 0} "
+                    f"head={diffs[:4]} tail={diffs[-4:]}"
+                )
+            line = (
+                f"{t0:.3f} pid={os.getpid()} path={path} G={G} tokens={tokens} "
+                f"batch={batch} q={qsum} kv=[{min(kv) if kv else -1},"
+                f"{max(kv) if kv else -1}] pos=[{pmin},{pmax}] "
+                f"max_q_arg={max_query_len} graph_shape={graph_shape} "
+                f"issues={issues if issues else 'OK'}"
+            )
+            log_path = os.environ.get(
+                "VLLM_STEP5_GBSA_VALIDATE_LOG",
+                f"/tmp/gbsa_validate_{os.getpid()}.log",
+            )
+            fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+            try:
+                os.write(fd, (line + "\n").encode())
+            finally:
+                os.close(fd)
+        except Exception as exc:  # noqa: BLE001
+            log_path = os.environ.get(
+                "VLLM_STEP5_GBSA_VALIDATE_LOG",
+                f"/tmp/gbsa_validate_{os.getpid()}.log",
+            )
+            fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+            try:
+                os.write(fd, f"{t0:.3f} pid={os.getpid()} VALIDATE_ERROR {exc}\n".encode())
+            finally:
+                os.close(fd)
+
     def _build_gbsa_metadata(
         self,
         positions: torch.Tensor,
@@ -390,6 +501,16 @@ class AscendStep5DSAMetadataBuilder(
             region_size=self.gbsa_region_size,
             topk=self.gbsa_topk,
         )
+        if os.environ.get("VLLM_STEP5_GBSA_VALIDATE", "0") == "1":
+            self._validate_gbsa_inputs(
+                positions=positions,
+                cu_seqlens_q=cu_seqlens_q,
+                seqused_kv=seqused_kv,
+                counts=counts,
+                max_query_len=max_query_len,
+                path=path,
+                graph_shape=graph_shape,
+            )
         metadata = gbsa_sparse_attention_metadata(
             counts,
             num_heads=self.gbsa_num_heads,
@@ -578,9 +699,28 @@ class AscendStep5DSAMetadataBuilder(
                 # （capture 是 4 请求×4 行，运行时活跃请求可能只有 1/3），
                 # _build_gbsa_metadata 会返回新张量，而 captured graph 仍读
                 # capture 时烘焙的旧 buffer 地址 → GBSA 读到过期 metadata 挂死。
-                padded_decodes = num_input_tokens // max(1, decode_query_len)
-                padded_decodes = min(padded_decodes, int(seq_lens.shape[0]))
-                active_decodes = max(active_decodes, padded_decodes)
+                #
+                # 2026-12-16 修复：只有真正的 padded uniform decode 图步才能把
+                # active_decodes 扩到 capture 桶大小 —— 即没有 prefill 请求、
+                # query_start_loc 每段都等于 decode_query_len、且段数等于
+                # num_input_tokens // decode_query_len。否则 eager 混合 batch 的
+                # 总 token 数偶尔恰好等于 capture 桶（如 [decode q=4,
+                # catch-up/prefill q=12] = 16）时，会把非 decode 请求吞进 decode
+                # metadata：cu_seqlens_q=[0,4,16]（sum=16, maxq=12）与 counts
+                # （tokens=8, max_q=4）不符 → AICPU metadata op 校验失败 507018。
+                uniform_decode_qlen = (
+                    int(query_lens_cpu.min().item()) == decode_query_len
+                    and int(query_lens_cpu.max().item()) == decode_query_len
+                )
+                if (
+                    num_prefills == 0
+                    and decode_query_len > 0
+                    and uniform_decode_qlen
+                    and len(qsl_cpu) - 1 == num_input_tokens // decode_query_len
+                ):
+                    padded_decodes = num_input_tokens // decode_query_len
+                    padded_decodes = min(padded_decodes, int(seq_lens.shape[0]))
+                    active_decodes = max(active_decodes, padded_decodes)
             gbsa_metadata = None
             if active_decodes > 0:
                 decode_seq_lens = seq_lens[:active_decodes]

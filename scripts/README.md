@@ -123,41 +123,44 @@ python3 scripts/accuracy/compare_greedy_outputs.py /tmp/a.json /tmp/b.json
 > 注意：本栈 greedy 的**逐字输出跨运行不可复现**（MTP 投机路径放大数值差），同一服务连跑
 > 两次也会不同。精度判定用 `cap_check` 通过率 + accept，不要用逐字 diff 下结论。
 
-### 2.1 并发扫描（4/8/16/32/64，同一实例 + 同一个脚本）
+### 2.1 并发扫描（4/8/16/32/64，同一实例 + 同一个脚本，全部 16K/1K）
 
 启动：`deploy_pp4.sh` 默认就是并发档（**MAXSEQS=64 + cap64 + 16-token 准入量化**，
-bs16 与 cap16 同级：~66ms / ~921 TPS）。测试：
+bs16 与 cap16 同级：~66ms / ~920 TPS）。测试：
 
 ```bash
 bash scripts/start/deploy_pp4.sh conc          # 16 卡同一实例，约 3–4 分钟
 # 默认每档前重起（官方复现口径；约 +25 分钟）：
 bash scripts/benchmark/bench_concurrency_sweep.sh
-# 快速体检（同一实例连跑，省 20 分钟；可能遇已知 AICPU 崩服，见下）：
+# 快速体检（同一实例连跑，约 14 分钟；已验证 4→64 连续全过）：
 STEP5_SWEEP_RESTART_EACH=0 bash scripts/benchmark/bench_concurrency_sweep.sh
 ```
 
-> 同一实例连续跑多档 16K 压测，累计负载会在 decode 阶段触发
-> `GenericBlockSparseAttentionMetadata` AICPU 507018（实测 cc8/cc32 都中过，
-> 与问题04 同签名）；所以官方数字用默认的“每档新鲜实例”，单实例快速跑只作体检。
+默认矩阵（4/8/16/32/64 全部统一 **16K 输入 / 1K 输出**，纯 decode 口径）：
 
-默认矩阵（输入随并发缩放，保证 `0.9×KV` 装得下；所有档位都是纯 decode 口径）：
-
-| cc | input/output | 参考 ITL p50 | 参考 decode TPS | coverage |
+| cc | input/output | ITL p50 | decode TPS | coverage |
 |---:|---|---:|---:|---:|
-| 4  | 16384/1024 | 56.8ms | 246.8 | 0.846 |
-| 8  | 16384/1024 | 65.4ms | 462.7 | 0.929 |
-| 16 | 16384/1024 | 66.0ms | 921.6 | 0.945 |
-| 32 | 8192/1024  | 104.8ms | 1178.4 | 0.944 |
-| 64 | 4096/1024  | 100.2ms | 2325.4 | 0.950 |
+| 4  | 16384/1024 | 52.38ms | 270.9 | 0.897 |
+| 8  | 16384/1024 | 63.70ms | 480.3 | 0.948 |
+| 16 | 16384/1024 | 65.92ms | 917.2 | 0.918 |
+| 32 | 16384/1024 | 111.80ms | 1061.5 | 0.937 |
+| 64 | 16384/1024 | 135.19ms | 1773.1 | 0.898 |
 
-（2026-12-15 `unified64_1215*` 实测；轮间/服务老化有 ±1.5ms 噪声。）
+（2026-12-16 `fix_all16k_1216` 同一实例连续 3 轮实测，0 ERROR；
+`verify_pp4 fix64_1216` 同时 PASS：prefill 15,369.9 / decode 65.97ms / 913.2 TPS /
+cap_check 16/16 / long_smoke 12/16 bad=0。轮间/服务老化有 ±1.5ms 噪声。）
 
-**为什么 32/64 不是 16K**：PP4 KV=379,663 tokens（0.9 守卫后 341,696），16K+1K
-每请求 17,408 tokens ⇒ 单波最多 ~19 个请求。实测 **32 个 16K 请求**（MAXSEQS=16 与 64
-都一样）会在 decode 阶段触发 `GenericBlockSparseAttentionMetadata` AICPU 507018 崩服
-（与问题04 同签名）；因此默认矩阵 cc32 用 8K、cc64 用 4K。若强行
-`bench_concurrency_sweep.sh 4,8,16,32,64 16384`，脚本会**跳过 32/64 并提示**，不会把
-服务压崩；要复现崩服才设 `STEP5_SWEEP_ALLOW_SERVING=1`。
+**16K×32/64 的 507018 已于 12-16 根因修复**（详见 §5）：`build()` 把总 token 数恰等于
+capture 桶的 eager 混合 batch（如 `[decode q=4, catch-up q=12] = 16`）误当 padded
+uniform decode，导致 decode metadata 的 `cu_seqlens_q` 与 `counts` 不符。修复前 32 个
+16K 请求会崩服（因此 12-15 曾把 cc32/64 缩成 8K/4K）；修复后实测 32×16K 稳态 KV 占用
+41.8%、64×16K 83.8%，全 16K 矩阵通过。
+
+**KV 守卫**：serve 日志的 `GPU KV cache size`（≈379,695）按 131,072-token 请求粒度
+估算，对 16K 请求显著低估（实测有效容量 ~1.25M tokens）。harness 的
+`--num-kv-cache` 只做 0.9× 跳过判断、不影响实测；sweep 默认 `STEP5_SWEEP_GUARD_KV=1300000`。
+若某档 `cc*(in+out) > 0.9×GUARD_KV` 默认跳过并提示；`STEP5_SWEEP_ALLOW_SERVING=1`
+可改走端到端 serving 口径（接受排队）。
 
 ## 3. 口径与阈值
 
@@ -166,10 +169,13 @@ STEP5_SWEEP_RESTART_EACH=0 bash scripts/benchmark/bench_concurrency_sweep.sh
   观测的 chunk 间隔（MTP 下一个 chunk 可含多个 token）。
 - prefill 门禁线：**bs16 ≥ 15,078 TPS**；变化 < −2% 视为回归（±1.5% 属噪声）。
 - accept 用服务日志 `SpecDecoding metrics` 做交叉校验（`bench_baseline_mtp3.sh` 自动算）。
-- 标准 decode 仍以 bs16 为准；并发扫描见 §2.1（cc32/64 用 8K/4K 缩放输入；
-  16K×32/64 已知 AICPU 崩服，不做“多客户端同一 16K 负载”的吞吐结论）。
+- 标准 decode 仍以 bs16 为准；并发扫描见 §2.1（4/8/16/32/64 全 16K/1K 纯 decode；
+  16K×32/64 的 GBSA metadata 507018 已于 12-16 修复，见 §5）。
 - 脚本里的 `STEP5_NUM_KV_CACHE` 默认 **1,595,511** 只作容量守卫，不是实际 KV；换机后
   按启动日志的 `GPU KV cache size` 覆盖，否则可能误判容量或让 harness 分波。
+  注意：对 **16K 请求**，日志的 `GPU KV cache size`（≈379,695）按 131,072-token 请求
+  粒度估算、会明显低估（实测 64×16K 稳态占用 83.8% ⇒ 有效容量 ~1.25M tokens）；
+  并发扫描用 `STEP5_SWEEP_GUARD_KV=1300000`（见 §2.1）。
 
 ## 4. 默认开关与实测负结果
 
@@ -193,9 +199,13 @@ reject_sample OOB/MTP=1 修复、CSA prefill 两件（prefill 门禁的唯一来
   （假“代码崩溃”）。`clean_round.sh` 会等。
 - **health 200 不代表服务可用**：图捕获失败/首个请求挂死时 health 仍可能 200。
   判定要用真实请求（`cap_check.py --n 2 --tokens 32`）。
-- **32/64 个 16K 请求会崩服**：`GenericBlockSparseAttentionMetadata` AICPU 507018
-  （`MAXSEQS=16` 与 64 均复现，2026-12-15 实测）；32/64 并发压测用 §2.1 默认矩阵的
-  8K/4K，`bench_concurrency_sweep.sh` 对 16K×32/64 默认跳过。
+- **GBSA metadata AICPU 507018（12-16 已修根因）**：`dsa_attention.py` 的
+  `AscendStep5DSAMetadataBuilder.build()` 曾把“总 token 数恰等于 capture 桶”的 eager
+  混合 batch（如 `[decode q=4, catch-up q=12] = 16`）误当 padded uniform decode，把
+  非 decode 请求吞进 decode metadata，导致 `cu_seqlens_q` 与 `counts` 行数不符、内核
+  校验失败 → 507018。现已限定只有真 padded uniform decode 步才扩 `active_decodes`；
+  诊断开关 `VLLM_STEP5_GBSA_VALIDATE=1`（默认关，写 `/tmp/gbsa_validate_<pid>.log`）
+  可复现/自查任何 507018 的非法输入。
 - **切换 triton 版本/大改代码后清 `~/.triton/cache`**（起服脚本默认会清；
   `STEP5_KEEP_TRITON_CACHE=1` 可保留）。kill -9 打断 capture 也会污染 cache。
 - **图捕获期间（health 200 之前）不要改源码或 `.pp_partition`**。

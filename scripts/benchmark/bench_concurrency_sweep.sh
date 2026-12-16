@@ -2,31 +2,34 @@
 # =============================================================================
 # Step5 并发扫描（一个脚本覆盖 4/8/16/32/64 客户端并发）
 # =============================================================================
-# 口径（2026-12-15 定版）：
+# 口径（2026-12-16 定版，吞吐/崩溃根因修复后）：
 #   * 启动：scripts/start/deploy_pp4.sh（同一个实例：MAXSEQS=64、
 #     VLLM_STEP5_DECODE_TOKEN_CAP=64、VLLM_STEP5_DECODE_QUANTUM_TOKENS=16）。
-#   * 默认并发矩阵（输入随并发缩放，保证 0.9×KV 装得下、且不触发 32×16K 的
-#     GBSA metadata AICPU 507018 硬崩）：
-#       cc 4/8/16 → in 16,384 / out 1,024
-#       cc 32     → in  8,192 / out 1,024
-#       cc 64     → in  4,096 / out 1,024
-#     PP4 KV≈379,663 tokens；16K×32 需要 557,056 tokens，物理上装不下，
-#     且实测 32 个 16K 请求（无论 MAXSEQS=16 还是 64）会崩服。
-#   * 每档若 need ≤ 0.9×KV → 纯 decode 口径（step5_benchmark_pd_tps.py，
-#     稳定窗口 TPS + ITL p50 + coverage），所有矩阵档均走此口径。
-#   * 若显式把输入压回 16K 导致装不下：默认跳过并提示（不会把服务压崩）；
-#     STEP5_SWEEP_ALLOW_SERVING=1 才走端到端 serving 口径（接受排队；
-#     32/64×16K 已知会崩，仅用于复现问题）。
+#   * 默认并发矩阵：cc 4/8/16/32/64 全部统一 16K 输入 / 1K 输出，
+#     纯 decode 口径（step5_benchmark_pd_tps.py，稳定窗口 TPS + ITL p50 + coverage）。
+#     实测 32×16K 稳态 KV 占用 41.8%、64×16K 83.8%，同一实例装得下。
+#   * 2026-12-16 修复了 `AscendStep5DSAMetadataBuilder.build()` 的 GBSA metadata
+#     崩溃（eager 混合 batch 总 token 数恰等于 capture 桶时把非 decode 请求吞进
+#     decode metadata → cu_seqlens_q 与 counts 不符 → AICPU 507018）；此前
+#     16K×32/64 和单实例连续扫描的崩服都来自这一处，现已解除，无需缩放输入。
+#   * KV 守卫说明：serve 日志的 `GPU KV cache size` 是按 131,072-token 请求粒度
+#     估算的（2.90×131072=379,695），对 16K 请求显著低估（实测有效容量 ~1.25M
+#     tokens）。harness 的 `--num-kv-cache` 只用于 0.9× 守卫判断、不影响实测；
+#     这里默认用 `STEP5_SWEEP_GUARD_KV=1300000`（可用环境变量覆盖）。真实容量由
+#     引擎调度器保证：若装不下，harness 会报 incomplete/coverage 不足或排队。
+#   * 若某档 `cc*(in+out) > 0.9×GUARD_KV`：默认跳过并提示；
+#     STEP5_SWEEP_ALLOW_SERVING=1 时改走端到端 serving 口径（接受排队）。
 #
 # 用法：
-#   bash bench_concurrency_sweep.sh                     # 4,8,16,32,64 默认矩阵
+#   bash bench_concurrency_sweep.sh                     # 4,8,16,32,64 全 16K/1K
 #   bash bench_concurrency_sweep.sh 4,16                # 只跑指定档
-#   bash bench_concurrency_sweep.sh 4,8,16,32,64 16384  # 强制 16K（32/64 会跳过）
+#   bash bench_concurrency_sweep.sh 4,8,16,32,64 16384  # 指定统一输入长度
 #   STEP5_SWEEP_ITERS=2 bash bench_concurrency_sweep.sh # 纯 decode 轮数
 #   STEP5_SWEEP_RESTART_EACH=0 bash bench_concurrency_sweep.sh
 #       # 快速体检：同一实例连跑（默认 1 = 每档前重起，官方复现用；约 +25 分钟）
 #
-# 环境变量覆盖：STEP5_BENCH_PORT、STEP5_NUM_KV_CACHE（缺省从 serve 日志读）、
+# 环境变量覆盖：STEP5_BENCH_PORT、STEP5_NUM_KV_CACHE（服务器日志 KV 覆盖）、
+#   STEP5_SWEEP_GUARD_KV（harness 守卫用逻辑容量，默认 1300000）、
 #   STEP5_SWEEP_OUTPUT_LEN、STEP5_SWEEP_TAG、STEP5_SWEEP_RESTART_EACH、
 #   STEP5_SWEEP_ALLOW_SERVING、STEP5_SWEEP_NUM_PROMPTS_FACTOR（serving 档
 #   num_prompts = cc * factor，默认 1.5）。
@@ -45,16 +48,7 @@ TAG="${STEP5_SWEEP_TAG:-conc_sweep}"
 RESTART_EACH="${STEP5_SWEEP_RESTART_EACH:-1}"
 ALLOW_SERVING="${STEP5_SWEEP_ALLOW_SERVING:-0}"
 NP_FACTOR="${STEP5_SWEEP_NUM_PROMPTS_FACTOR:-1.5}"
-
-# 默认并发矩阵：输入随并发缩放，让 0.9×KV 装得下，且避开 32×16K 的 AICPU 崩服。
-default_in_len() {
-  case "$1" in
-    4|8|16|1|2) echo 16384 ;;
-    32)         echo 8192 ;;
-    64)         echo 4096 ;;
-    *)          echo 16384 ;;
-  esac
-}
+GUARD_KV="${STEP5_SWEEP_GUARD_KV:-1300000}"
 
 export PATH="$STEP5_VENV/bin:$PATH"
 STAMP="$(date +%Y%m%d-%H%M%S)"
@@ -108,7 +102,7 @@ restart_service() {
 run_decode() {
   local cc=$1 json
   log "[cc=$cc] 纯 decode 口径（in=$IN_LEN out=$OUT_LEN，iters=$ITERS）"
-  STEP5_NUM_KV_CACHE="$KV" \
+  STEP5_NUM_KV_CACHE="$GUARD_KV" \
   STEP5_BENCH_ITERS="$ITERS" \
   STEP5_BENCH_TAG="$TAG" \
   STEP5_BENCH_RESULT_DIR="$OUTDIR" \
@@ -208,13 +202,10 @@ PY
 }
 
 # ---- main -------------------------------------------------------------------
-if [ -n "$IN_ARG" ]; then
-  log "=== Step5 concurrency sweep: cc=$CC_LIST in=$IN_ARG out=$OUT_LEN（统一输入覆盖）==="
-else
-  log "=== Step5 concurrency sweep: cc=$CC_LIST out=$OUT_LEN（默认矩阵：16K/16K/16K/8K/4K）==="
-fi
+IN_LEN="${IN_ARG:-16384}"
+log "=== Step5 concurrency sweep: cc=$CC_LIST in=$IN_LEN out=$OUT_LEN（默认矩阵：全部 16K/1K）==="
 KV=$(read_kv)
-log "    service=http://127.0.0.1:$PORT  KV=$KV tokens  usable(0.9)=$((KV*9/10))"
+log "    service=http://127.0.0.1:$PORT  日志KV=$KV tokens  guard_KV=$GUARD_KV usable(0.9)=$((GUARD_KV*9/10))"
 log "    outdir=$OUTDIR  restart_each=$RESTART_EACH"
 [ "$RESTART_EACH" = 1 ] && log "[note] 官方复现：每个并发档前重启服务；快速体检可设 0"
 
@@ -227,7 +218,7 @@ for cc in "${CCS[@]}"; do
     restart_service "$cc" || { FAILED=$((FAILED+1)); continue; }
     KV=$(read_kv)
   fi
-  # 服务中途崩服（GBSA metadata AICPU 等）时不要再对着死服务压测。
+  # 服务中途崩服时不要再对着死服务压测。
   code=$(curl -s -m5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/health" || true)
   if [ "$code" != 200 ]; then
     log "[FAIL] cc=$cc health=$code，服务已不可用，中止后续档位"
@@ -235,22 +226,16 @@ for cc in "${CCS[@]}"; do
     FAILED=$((FAILED+1))
     break
   fi
-  if [ -n "$IN_ARG" ]; then
-    IN_LEN="$IN_ARG"
-  else
-    IN_LEN=$(default_in_len "$cc")
-  fi
   need=$((cc * (IN_LEN + OUT_LEN)))
-  usable=$((KV * 9 / 10))
+  usable=$((GUARD_KV * 9 / 10))
   if [ "$need" -le "$usable" ]; then
     run_decode "$cc" || FAILED=$((FAILED+1))
   elif [ "$ALLOW_SERVING" = 1 ]; then
     log "[cc=$cc] in=$IN_LEN KV 需求 $need > 可用 $usable → 端到端 serving（接受排队）"
     run_serving "$cc" || FAILED=$((FAILED+1))
   else
-    log "[skip] cc=$cc in=$IN_LEN：需 $need > 可用 $usable tokens。"
-    log "       32/64×16K 已知触发 GBSA metadata AICPU 507018 崩服；默认矩阵用 8K/4K。"
-    log "       如确需压 16K×32/64，设 STEP5_SWEEP_ALLOW_SERVING=1（会接受排队，且可能崩服）。"
+    log "[skip] cc=$cc in=$IN_LEN：需 $need > 守卫可用 $usable tokens（可调 STEP5_SWEEP_GUARD_KV）。"
+    log "       如确需测该档，设 STEP5_SWEEP_ALLOW_SERVING=1（端到端 serving，接受排队）。"
     printf '%s\t-\tskipped\t-\t-\t-\t-\t-\t-\t-\t%s\n' "$cc" "kv-need=$need>usable=$usable" >> "$SUMMARY"
   fi
 done
